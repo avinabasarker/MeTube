@@ -1,4 +1,4 @@
-# MeTube 2.0
+# MeTube 2.1
 
 A dark, professional desktop app for downloading YouTube links as **MP3 (320K) · M4A · MP4 (up to 2160p)** — with a proper queue, parallel downloads, history, and an engine that keeps itself up to date.
 
@@ -7,6 +7,15 @@ Cross-platform: **Linux** (primary) and **Windows**, from the same codebase. No 
 <img src="assets/icons/app_256.png" width="96" alt="MeTube icon">
 
 ---
+
+## What's new in 2.1
+
+MeTube 2.1 keeps the 2.0 feature set and fixes what got in the way:
+
+- **Cookies that need a JavaScript runtime** — if the engine needs one to read cookies, MeTube asks once and can download Deno into its own data folder. Nothing to install by hand. Settings → Engine shows the version in use.
+- **Cookie failures say why** — a browser profile that does not exist, or a locked cookie database, stops the item with one plain sentence instead of retrying forever.
+- **Failed items come back on their own** — a retryable failure is queued again automatically; a permanent one keeps its message.
+- **Cleaner exit** — closing the window cancels its own timers, so no Tcl errors land in the log on quit.
 
 ## What's new in 2.0
 
@@ -62,7 +71,9 @@ Optional — add MeTube to your application menu:
 
 ### Windows
 
-Run `run.bat` from the source tree (needs Python 3.10+ from [python.org](https://python.org) with *Add to PATH*), or build the standalone exe with `python scripts/build_ship_win.py` (PyInstaller, produces `dist\MeTube2.0-win\`).
+Download `MeTube.exe` from the [Releases page](../../releases/latest) and put it in a folder you can write to (Desktop, `D:\Apps` — not Program Files). Double-click it: the first launch asks once for a download folder, and the app fetches the engine (~230 MB) into its own data folder.
+
+Or run `run.bat` from the source tree (needs Python 3.10+ from [python.org](https://python.org) with *Add to PATH*), or build the standalone exe with `python scripts/build_ship_win.py` (PyInstaller, produces `dist\MeTube2.0-win\`).
 
 ---
 
@@ -132,6 +143,14 @@ On Linux, make sure the files are executable (`chmod +x`). Wrong names (`yt-dlp 
 | **Queue looks stuck** | Open `data/logs/app.log` — every download logs its start, folder and outcome. |
 | **Quality dropdown greyed out** | Deliberate — quality only applies to MP4. |
 | **Second launch does nothing new** | Single-instance by design; the running window comes to the front. |
+
+---
+
+## Cookies (persistent bot checks)
+
+Settings → Features → **Browser cookies** reads the cookie store of the browser you are signed in to YouTube with (Firefox, Chrome, Chromium, Brave, Edge, Vivaldi, LibreWolf, Opera). Nothing is uploaded, and the cookies also unlock age-restricted and members-only videos. Close the browser first if the engine reports a locked cookie database.
+
+Reading cookies needs a small JavaScript runtime. If your PC has none, MeTube asks once and can download Deno into its own data folder (about 40 MB); the version in use is shown in Settings → Engine.
 
 ---
 
