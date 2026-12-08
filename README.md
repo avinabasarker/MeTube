@@ -210,4 +210,15 @@ MeTube has no accounts, no analytics, and sends nothing but the requests require
 |---|---|
 | yt-dlp | Unlicense (public domain) |
 | FFmpeg / FFprobe | LGPL / GPL — see the FFmpeg project |
-| MeTube itself | MIT |
+| MeTube for Windows and Linux (this repository) | MIT — see `LICENSE` |
+| MeTube for Android (`android/`) | GPL-3.0 — see `android/LICENSE` |
+| youtubedl-android (used by the Android app) | GPL-3.0 |
+
+## Licence
+
+The desktop app for Windows and Linux is **MIT**. You can use it, change it and
+share it, as long as you keep the copyright notice. See `LICENSE`.
+
+The Android app in `android/` is **GPL-3.0**. It links
+[youtubedl-android](https://github.com/yausername/youtubedl-android), which is
+GPL-3.0, so the whole Android app must be GPL-3.0 too. See `android/LICENSE`.
