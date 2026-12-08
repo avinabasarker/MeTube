@@ -27,5 +27,10 @@ The APK is large (about 125 MB) because it carries Python, yt-dlp and FFmpeg.
 
 ## State
 
-Work in progress. One link at a time works. The queue, the foreground service,
-settings, history and the share sheet are not built yet.
+Work in progress. Working now: a queue, manual Start, Pause all, per-item
+pause / resume / cancel / retry, and a foreground service, so downloads keep
+going with the screen off. Finished files go to `Download/`.
+
+Not built yet: a settings screen, history, playlist expansion, the share sheet,
+`cookies.txt` import and the yt-dlp update. Parallel workers exist in the code
+(1-4) but the setting is not on a screen yet, so it stays at 1.
