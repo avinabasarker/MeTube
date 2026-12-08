@@ -21,7 +21,7 @@ MeTube 2.1 keeps the 2.0 feature set and fixes what got in the way:
 
 MeTube 2.0 is a full redesign and cross-platform port of the original Windows-only app.
 
-- **New Ember UI** — near-black surfaces with a warm amber accent, collapsible sidebar, status-edge cards (the colored strip on each card tracks its state), compact icon actions with tooltips, quick-pick format chips, a designed empty state, subtle animations, drag & drop links onto the window, and a window that remembers its size and position. Bundled **Inter** font for identical rendering on Windows and Linux.
+- **New Ember UI** — near-black surfaces with a warm amber accent, collapsible sidebar, status-edge cards (the colored strip on each card tracks its state), compact icon actions with tooltips, quick-pick format chips, a designed empty state, drag & drop links onto the window, and a window that remembers its size and position. Bundled **Inter** font for identical rendering on Windows and Linux.
 - **Linux support** — native engine binaries (`yt-dlp_linux`, static `ffmpeg`/`ffprobe`), XDG data folders, desktop notifications, single-instance wake-up, keep-awake via `systemd-inhibit`, "reveal in file manager" via freedesktop D-Bus.
 - **Auto-updating engine** — a silent daily check downloads the newest yt-dlp, verifies it, and swaps it in atomically. A busy Windows binary is parked and applied on next launch.
 - **Parallel downloads** — run 1–4 downloads at once (default 1). Anti-bot delays are kept between starts.
@@ -29,7 +29,7 @@ MeTube 2.0 is a full redesign and cross-platform port of the original Windows-on
 - **Queue reorder** — drag queued cards with the grip dots on their left edge.
 - **Per-format subfolders** — `MP3/`, `M4A/`, `MP4/` inside your download folder (toggle).
 - **Browser cookies** — age-restricted / members-only videos via Firefox, Chrome, Chromium, Brave, Edge, Vivaldi, LibreWolf or Opera.
-- **Embedded subtitles** — soft subs inside MP4, no sidecar files (off by default, language list configurable).
+- **Embedded subtitles** — soft subs inside MP4, no sidecar files (off by default, language list from a dropdown).
 - **Download archive** — `data/archive.txt` remembers completed video IDs and silently skips them when pasted again.
 - **Auto-retry failed items** on the next launch (optional).
 - **Finish feedback** — desktop notification + a soft two-note chime when the queue drains.
@@ -166,7 +166,7 @@ python3 scripts/build_ship_win.py       # Windows -> dist\MeTube2.0-win\
 ## Tests
 
 ```bash
-python3 scripts/selftest.py             # 73 logic checks, no GUI
+python3 scripts/selftest.py             # 107 logic checks, no GUI
 python3 scripts/pipeline_test.py        # real engine: downloads, queue, archive
 xvfb-run python3 scripts/ui_smoke.py    # headless UI test + screenshots
 xvfb-run python3 scripts/app_integration_test.py   # full app, real engine
