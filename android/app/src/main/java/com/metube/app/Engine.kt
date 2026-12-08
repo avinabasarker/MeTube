@@ -43,7 +43,11 @@ object Engine {
         subtitleLangs: String = "en",
         onProgress: (Float, Long, String) -> Unit,
     ): Result<File> {
-        val request = buildRequest(url, fmt, quality, outDir, subtitles, subtitleLangs)
+        val request = YoutubeDLRequest(url)
+        arguments(fmt, quality, outDir, subtitles, subtitleLangs).forEach { (flag, value) ->
+            if (value == null) request.addOption(flag) else request.addOption(flag, value)
+        }
+
         val response = try {
             YoutubeDL.getInstance().execute(
                 request = request,
@@ -68,26 +72,30 @@ object Engine {
         }
     }
 
-    private fun buildRequest(
-        url: String,
+    /**
+     * The yt-dlp option list as (flag, value) pairs. A null value is a flag
+     * with no value. Kept pure so a unit test can check every branch.
+     */
+    internal fun arguments(
         fmt: String,
         quality: String,
         outDir: File,
-        subtitles: Boolean,
-        subtitleLangs: String,
-    ): YoutubeDLRequest {
-        val request = YoutubeDLRequest(url)
-        request.addOption("--quiet")
-        request.addOption("--no-warnings")
-        request.addOption("--progress")
-        request.addOption("--newline")
-        request.addOption("--windows-filenames")
-        request.addOption("--trim-filenames", "100")
-        request.addOption("--no-mtime")
-        request.addOption("--no-playlist")
-        request.addOption("-o", File(outDir, "%(title)s.%(ext)s").absolutePath)
-        // yt-dlp prints the final path, so we do not have to guess the file.
-        request.addOption("--print", "after_move:%(filepath)s")
+        subtitles: Boolean = false,
+        subtitleLangs: String = "en",
+    ): List<Pair<String, String?>> {
+        val args = mutableListOf(
+            "--quiet" to null,
+            "--no-warnings" to null,
+            "--progress" to null,
+            "--newline" to null,
+            "--windows-filenames" to null,
+            "--trim-filenames" to "100",
+            "--no-mtime" to null,
+            "--no-playlist" to null,
+            "-o" to File(outDir, "%(title)s.%(ext)s").absolutePath,
+            // yt-dlp prints the final path, so we do not have to guess the file.
+            "--print" to "after_move:%(filepath)s",
+        )
 
         when (fmt) {
             "MP4" -> {
@@ -97,31 +105,31 @@ object Engine {
                 } else {
                     "bestvideo*+bestaudio/best"
                 }
-                request.addOption("-f", selector)
-                request.addOption("-S", "res,codec:h264:m4a")
-                request.addOption("--merge-output-format", "mp4")
+                args += "-f" to selector
+                args += "-S" to "res,codec:h264:m4a"
+                args += "--merge-output-format" to "mp4"
                 if (subtitles) {
-                    request.addOption("--embed-subs")
-                    request.addOption("--sub-langs", subtitleLangs)
+                    args += "--embed-subs" to null
+                    args += "--sub-langs" to subtitleLangs
                 }
             }
             "MP3" -> {
-                request.addOption("-x")
-                request.addOption("--audio-format", "mp3")
-                request.addOption("--audio-quality", "320K")
-                request.addOption("--embed-thumbnail")
-                request.addOption("--embed-metadata")
-                request.addOption("--convert-thumbnails", "jpg")
+                args += "-x" to null
+                args += "--audio-format" to "mp3"
+                args += "--audio-quality" to "320K"
+                args += "--embed-thumbnail" to null
+                args += "--embed-metadata" to null
+                args += "--convert-thumbnails" to "jpg"
             }
             else -> {
-                request.addOption("-x")
-                request.addOption("--audio-format", "m4a")
-                request.addOption("--embed-thumbnail")
-                request.addOption("--embed-metadata")
-                request.addOption("--convert-thumbnails", "jpg")
+                args += "-x" to null
+                args += "--audio-format" to "m4a"
+                args += "--embed-thumbnail" to null
+                args += "--embed-metadata" to null
+                args += "--convert-thumbnails" to "jpg"
             }
         }
-        return request
+        return args
     }
 
     /**
