@@ -1,0 +1,12 @@
+# MeTube 2.0 - runtime dependencies (all platforms)
+customtkinter==5.2.2
+pillow>=10.0.0
+psutil>=5.9.0
+tkinterdnd2>=0.4.0
+
+# system tray
+pystray>=0.19.0
+python-xlib>=0.33 ; platform_system == 'Linux'
+
+# Windows-only desktop toast notifications
+winotify==1.1.0 ; platform_system == 'Windows'

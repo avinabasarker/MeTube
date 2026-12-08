@@ -1,19 +1,19 @@
-"""MeTube entry point and main window.
+"""MeTube 2.0 entry point and main window (cross-platform).
 
-Threading rules (Section 10): widgets are created and mutated only on the Tk
-main thread.  Background workers push plain dicts onto ``self.events`` and the
-``after(100)`` poller applies them.
+Threading rules: widgets are created and mutated only on the Tk main thread.
+Background workers push plain dicts onto ``self.events`` and the ``after(100)``
+poller applies them.
 """
 
 from __future__ import annotations
 
-import ctypes
+import datetime as _dt
 import logging
 import os
 import queue
-import subprocess
 import sys
 import threading
+import time as _time
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
@@ -24,50 +24,43 @@ from metube import (
     binaries,
     config,
     downloader,
+    fonts,
     keepawake,
     logger,
     notify,
     settings as settings_module,
     single_instance,
+    sound,
     store,
+    updater,
     utils,
 )
 from metube.engine import QueueManager
 from metube.metadata import MetadataFetcher
-from metube.models import ALL_FORMATS, QUALITIES, STATUS_COMPLETED, QueueItem
-from metube.theme import (
-    ACCENT,
-    ACCENT_HOVER,
-    BG,
-    BORDER,
-    CARD,
-    FAILURE,
-    FONT_BODY,
-    FONT_BUTTON,
-    FONT_HEADING,
-    FONT_ICON,
-    FONT_SMALL,
-    FONT_TITLE,
-    MUTED,
-    TEXT,
-)
-from metube.ui.card import QueueCard
+from metube.models import STATUS_COMPLETED, STATUS_QUEUED, QueueItem
+from metube.theme import BG, init_fonts, app_icon_photo
 from metube.ui.dialogs import FirstRunDialog, RestoreSessionDialog
 from metube.ui.history_view import HistoryView
+from metube.ui.main_view import MainView
 from metube.ui.settings_view import SettingsView
-from metube.ui.widgets import PlaceholderTextbox, ThumbnailLoader, Toast
+from metube.ui.sidebar import Sidebar
+from metube.ui.widgets import Toast
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("dark-blue")
 
 log = logging.getLogger("metube.app")
 
-PLACEHOLDER = "Paste YouTube links — separate with commas or new lines"
 EVENTS_PER_TICK = 40
+
+DEFAULT_GEOMETRY = "1120x720"
 
 
 class App(ctk.CTk):
     def __init__(self, skip_modals: bool = False, autostart: bool = True) -> None:
+        # Make the bundled Inter family visible to fontconfig/GDI *before*
+        # the Tk root exists (idempotent; main() calls this too).
+        fonts.ensure_fonts()
         super().__init__()
         self.skip_modals = skip_modals
         self.autostart = autostart
@@ -75,84 +68,121 @@ class App(ctk.CTk):
 
         self.title("MeTube")
         self._set_window_icon()
-        self.geometry("1000x680")
-        self.minsize(820, 560)
+        self.minsize(920, 600)
         self.configure(fg_color=BG)
 
+        init_fonts(self)
+        self._apply_geometry()
+
         self.settings = settings_module.load_settings()
-        # A settings.json copied from another PC can point at a folder that does
-        # not exist here (another drive letter, another user profile). Check it
-        # before anything writes there, and stay self-contained when it is gone.
         self._folder_notice = ""
         if settings_module.settings_exist() and not self.settings.get("first_run", False):
             self._folder_notice = self._ensure_download_folder()
+
         self.events: "queue.Queue[dict]" = queue.Queue()
         self.queue_manager = QueueManager(self.events, self.get_settings)
-        self.metadata = MetadataFetcher(self.events)
-        self.thumb_loader = ThumbnailLoader(self.events, size=(96, 54))
-        self.cards: dict[str, QueueCard] = {}
+        self.metadata = MetadataFetcher(self.events, self.get_settings)
+        self.thumb_loader = None  # created with the UI (needs icon size)
+        self.cards: dict[str, object] = {}
         self._thumb_images: dict[str, object] = {}
-        self._history_thumbs: dict[str, object] = {}
         self._views: dict[str, ctk.CTkFrame] = {}
-        self._current_view = "main"
+        self._current_view = "queue"
         self.engine_ready = False
         self._closing = False
+        self._poll_job: str | None = None
+        self._topmost_job: str | None = None
+        self._anim_job: str | None = None
         self._updater_running = False
-
-        if not skip_modals:
-            self._maybe_first_run()
+        self._dnd_ok = False
+        self._tray = None
 
         self._build_ui()
         self._sync_main_dropdowns()
+        self._setup_drag_and_drop()
+        self._setup_tray()
+        # The main window must be visible BEFORE any modal dialog: a
+        # transient window whose master is withdrawn is refused or left
+        # unfocused by some window managers (GNOME/Mutter via XWayland),
+        # which made the first-run dialog never appear on real desktops.
+        self._show_main_window()
+        if not skip_modals:
+            self._maybe_first_run()
         if not skip_modals:
             self._maybe_restore()
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.deiconify()
-        # The window is mapped from here on, but CustomTkinter only records
-        # that when its own update()/mainloop() run - and its mainloop()
-        # title-bar pass withdraws the window first and skips showing it again
-        # because withdraw() was called before the window ever existed (which
-        # is how this window is built). Marking it mapped here keeps that pass
-        # from hiding the UI, and makes later colour passes restore "normal".
-        try:
-            self._window_exists = True
-        except Exception:  # noqa: BLE001 - the attribute is CTk-internal
-            log.debug("could not mark the window as mapped", exc_info=True)
-        # Belt and braces: an app that runs invisibly looks exactly like
-        # "nothing happened" when the exe is double-clicked.
         self.after(150, self._ensure_window_shown)
         self.after(900, self._ensure_window_shown)
         self.after(120, self._startup_tasks)
-        self.after(100, self._poll_events)
+        self._poll_job = self.after(100, self._poll_events)
 
     # ==================================================================
     # construction helpers
     # ==================================================================
     def _set_window_icon(self) -> None:
-        """Use the bundled icon so the taskbar matches the built exe."""
         try:
-            icon = config.resource_path("assets/icon.ico")
-            if icon.exists():
-                self.iconbitmap(str(icon))
-        except (tk.TclError, OSError):
+            if os.name == "nt":
+                icon = config.resource_path("assets/icons/icon.ico")
+                if icon.exists():
+                    self.iconbitmap(str(icon))
+            else:
+                png = config.resource_path("assets/icons/app_256.png")
+                if not png.exists():
+                    png = config.resource_path("assets/icons/app.png")
+                if png.exists():
+                    self.iconphoto(True, tk.PhotoImage(file=str(png)))
+        except Exception:  # noqa: BLE001 - icon is cosmetic
             log.debug("could not set the window icon", exc_info=True)
 
-    def _ensure_window_shown(self) -> None:
-        """Guarantee the main window is really on screen.
+    def _apply_geometry(self) -> None:
+        try:
+            self.geometry(DEFAULT_GEOMETRY)
+        except Exception:  # noqa: BLE001
+            pass
 
-        CustomTkinter's title-bar colour pass withdraws the window while it
-        updates the DWM attribute; when it believes the window was never
-        mapped it does not show it again, leaving the app running with an
-        invisible window. Verify and re-show instead of trusting a single
-        deiconify(), and leave a log line when it has to be repeated.
-        """
+    def _restore_geometry(self) -> None:
+        """Apply the remembered window geometry (clamped to the screen)."""
+        if not bool(self.settings.get("remember_window", True)):
+            return
+        geometry = str(self.settings.get("window_geometry", "") or "")
+        if not geometry:
+            return
+        try:
+            size, _, offset = geometry.partition("+")
+            width, _, height = size.partition("x")
+            width = max(920, min(int(width), self.winfo_screenwidth() - 40))
+            height = max(600, min(int(height), self.winfo_screenheight() - 60))
+            x, _, y = offset.partition("+")
+            x = max(0, min(int(x), self.winfo_screenwidth() - width))
+            y = max(0, min(int(y), self.winfo_screenheight() - height))
+            self.geometry(f"{width}x{height}+{x}+{y}")
+        except (ValueError, TypeError):
+            log.debug("stored geometry %r unusable", geometry)
+
+    def _show_main_window(self) -> None:
+        """Map the (fully built) main window and wait (bounded) until the
+        window manager has really shown it, so modal dialogs never attach
+        to an unmapped master."""
+        try:
+            self.deiconify()
+            self.lift()
+            self.update_idletasks()
+            deadline = _time.monotonic() + 1.0
+            while not self.winfo_ismapped() and _time.monotonic() < deadline:
+                try:
+                    self.update()
+                except tk.TclError:
+                    break
+                _time.sleep(0.02)
+        except Exception:  # noqa: BLE001 - showing is best effort
+            log.debug("could not show the main window", exc_info=True)
+
+    def _ensure_window_shown(self) -> None:
         if self._closing:
             return
         try:
             state = self.state()
         except Exception:  # noqa: BLE001
-            log.debug("window state unavailable", exc_info=True)
             return
         if state == "withdrawn":
             log.warning("main window was left withdrawn - showing it again")
@@ -166,11 +196,6 @@ class App(ctk.CTk):
         return self.settings
 
     def _ensure_download_folder(self) -> str:
-        """Keep the remembered download folder usable across machines.
-
-        Returns a message for the user when the folder had to be replaced, or
-        an empty string when everything was already fine.
-        """
         configured = self.settings.download_folder
         folder = config.resolve_download_folder(configured)
         if config.folder_is_usable(folder):
@@ -178,7 +203,6 @@ class App(ctk.CTk):
                 self.settings["download_folder"] = str(folder)
                 settings_module.save_settings(self.settings)
             return ""
-
         fallback = config.portable_download_folder()
         log.warning(
             "remembered download folder %s is not usable here - using %s",
@@ -193,241 +217,148 @@ class App(ctk.CTk):
         )
 
     def _build_ui(self) -> None:
+        self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
-        self.grid_columnconfigure(0, weight=1)
 
-        main = ctk.CTkFrame(self, fg_color=BG)
-        main.grid_columnconfigure(0, weight=1)
-        main.grid_rowconfigure(2, weight=1)
-        self._views["main"] = main
+        self.sidebar = Sidebar(self, self)
+        self.sidebar.grid(row=0, column=0, sticky="ns")
 
-        self._build_header(main)
-        self._build_controls(main)
-        self._build_queue(main)
-        self._build_toolbar(main)
-        self._build_bottom(main)
-
-        self.settings_view = SettingsView(self, self)
-        self.history_view = HistoryView(self, self)
-        self._views["settings"] = self.settings_view
-        self._views["history"] = self.history_view
-
-        self.show_view("main")
+        self._views["queue"] = MainView(self, self)
+        self._views["history"] = HistoryView(self, self)
+        self._views["settings"] = SettingsView(self, self)
+        for view in self._views.values():
+            view.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+            view.place_forget()
 
         self.toast = Toast(self)
+        self.thumb_loader = self._make_thumb_loader()
+        self._restore_geometry()
+        self.show_view("queue")
 
-    def _build_header(self, parent) -> None:
-        header = ctk.CTkFrame(parent, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 8))
-        header.grid_columnconfigure(1, weight=1)
+    def _make_thumb_loader(self):
+        from metube.ui.widgets import ThumbnailLoader
 
-        ctk.CTkLabel(header, text="MeTube", font=FONT_TITLE, text_color=TEXT).grid(
-            row=0, column=0, sticky="w"
-        )
+        return ThumbnailLoader(self.events, size=(120, 68))
 
-        progress_block = ctk.CTkFrame(header, fg_color="transparent")
-        progress_block.grid(row=0, column=1, sticky="ew", padx=24)
-        progress_block.grid_columnconfigure(0, weight=1)
-        self.progress_label = ctk.CTkLabel(
-            progress_block,
-            text="0 of 0 complete",
-            font=FONT_SMALL,
-            text_color=MUTED,
-            anchor="w",
-        )
-        self.progress_label.grid(row=0, column=0, sticky="ew")
-        self.overall_bar = ctk.CTkProgressBar(
-            progress_block, height=5, corner_radius=3, progress_color=ACCENT,
-            fg_color=BORDER,
-        )
-        self.overall_bar.set(0)
-        self.overall_bar.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+    # ------------------------------------------------------------------
+    # drag & drop links onto the window
+    # ------------------------------------------------------------------
+    def _setup_drag_and_drop(self) -> None:
+        try:
+            from types import MethodType
 
-        self.history_button = ctk.CTkButton(
-            header,
-            text="History",
-            width=90,
-            height=32,
-            font=FONT_BUTTON,
-            fg_color="transparent",
-            border_width=1,
-            border_color=BORDER,
-            hover_color="#33333C",
-            text_color=TEXT,
-            command=lambda: self.show_view("history"),
-        )
-        self.history_button.grid(row=0, column=2, padx=(0, 8))
+            from tkinterdnd2 import DND_FILES, DND_TEXT, TkinterDnD
 
-        self.settings_button = ctk.CTkButton(
-            header,
-            text="⚙",
-            width=42,
-            height=32,
-            font=FONT_ICON,
-            fg_color="transparent",
-            border_width=1,
-            border_color=BORDER,
-            hover_color="#33333C",
-            text_color=TEXT,
-            command=lambda: self.show_view("settings"),
-        )
-        self.settings_button.grid(row=0, column=3)
+            TkinterDnD._require(self)
+            # tkinterdnd2 patches drop_target_register onto tkinter.BaseWidget,
+            # but ctk.CTk derives from tkinter.Tk (Misc + Wm), which is not a
+            # BaseWidget - so the root never gets the method. Bind the wrapper's
+            # implementation to this instance; it only needs self._w (".").
+            if not hasattr(self, "drop_target_register"):
+                self.drop_target_register = MethodType(
+                    TkinterDnD.DnDWrapper.drop_target_register, self
+                )
+            self.drop_target_register(DND_FILES, DND_TEXT)
+            # tkinter.Event carries no ``data`` attribute on Python 3.15 (a
+            # virtual event's payload is only reachable as the %D substitution),
+            # so bind through Tcl and take the dropped text from %D directly.
+            self._dnd_command = self.register(self._on_drop)
+            self.tk.call("bind", self._w, "<<Drop>>", f"{self._dnd_command} %D")
+            self._dnd_ok = True
+            log.info("drag & drop enabled (tkdnd)")
+        except Exception as exc:  # noqa: BLE001 - optional dependency
+            self._dnd_ok = False
+            log.warning("drag & drop unavailable: %s", exc)
 
-    def _build_controls(self, parent) -> None:
-        controls = ctk.CTkFrame(parent, fg_color="transparent")
-        controls.grid(row=1, column=0, sticky="ew", padx=20, pady=(4, 6))
+    def _on_drop(self, data: str) -> None:
+        """Handle <<Drop>>: ``data`` is the raw %D payload (text or file list)."""
+        if not data:
+            return
+        try:
+            tokens = [str(token).strip() for token in self.tk.splitlist(data)]
+        except Exception:  # noqa: BLE001 - plain text, not a Tcl list
+            tokens = [data.strip()]
 
-        ctk.CTkLabel(controls, text="Format", font=FONT_BODY, text_color=MUTED).pack(
-            side="left"
-        )
-        self.format_var = tk.StringVar(value=self.settings.default_format)
-        self.format_menu = ctk.CTkOptionMenu(
-            controls,
-            values=list(ALL_FORMATS),
-            variable=self.format_var,
-            width=110,
-            font=FONT_BODY,
-            fg_color=ACCENT,
-            button_color=ACCENT_HOVER,
-            command=self.on_format_change,
-        )
-        self.format_menu.pack(side="left", padx=(8, 20))
+        # The payload is a Tcl list: one element per dropped target.  A file
+        # path may contain spaces, so the elements must never be joined back
+        # into a string and re-split on whitespace - that queued one junk item
+        # per path fragment.  Only real links are passed on; a dropped file
+        # path is not a link.
+        links: list[str] = []
+        dropped_files = 0
+        for token in tokens:
+            if not token:
+                continue
+            if token.lower().startswith(("http://", "https://", "www.")):
+                links.append(token)
+            elif utils.extract_video_id(token):
+                links.append(token)
+            elif Path(token).is_file():
+                dropped_files += 1
+                log.info("ignored dropped file (not a link): %s", token)
+        if links:
+            self.add_links_from_text("\n".join(links))
+        elif dropped_files:
+            self.show_toast(
+                "Dropped files are not links - drag a YouTube URL instead", 5000
+            )
 
-        ctk.CTkLabel(controls, text="Quality", font=FONT_BODY, text_color=MUTED).pack(
-            side="left"
-        )
-        self.quality_var = tk.StringVar(value=self.settings.default_quality)
-        self.quality_menu = ctk.CTkOptionMenu(
-            controls,
-            values=list(QUALITIES),
-            variable=self.quality_var,
-            width=170,
-            font=FONT_BODY,
-            fg_color=ACCENT,
-            button_color=ACCENT_HOVER,
-        )
-        self.quality_menu.pack(side="left", padx=(8, 0))
+    # ------------------------------------------------------------------
+    # system tray (optional)
+    # ------------------------------------------------------------------
+    def _setup_tray(self) -> None:
+        try:
+            import pystray
+            from PIL import Image as PILImage
+        except Exception:  # noqa: BLE001 - optional dependency
+            log.info("pystray unavailable - tray icon disabled")
+            return
+        try:
+            icon_path = config.resource_path("assets/icons/tray.png")
+            if not icon_path.exists():
+                log.info("tray icon asset missing - tray disabled")
+                return
+            image = PILImage.open(icon_path)
 
-    def _build_queue(self, parent) -> None:
-        self.queue_frame = ctk.CTkScrollableFrame(parent, fg_color=BG)
-        self.queue_frame.grid(row=2, column=0, sticky="nsew", padx=14, pady=(4, 6))
-        self.queue_frame.grid_columnconfigure(0, weight=1)
+            def show_hide(_icon=None, _item=None):
+                self.events.put({"type": "tray_toggle"})
 
-        self.empty_label = ctk.CTkLabel(
-            self.queue_frame,
-            text="Paste YouTube links below to get started.",
-            font=FONT_BODY,
-            text_color=MUTED,
-        )
-        self.empty_label.grid(row=0, column=0, pady=40)
+            def pause_resume(_icon=None, _item=None):
+                self.events.put({"type": "tray_pause"})
 
-    def _build_toolbar(self, parent) -> None:
-        toolbar = ctk.CTkFrame(parent, fg_color="transparent")
-        toolbar.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 6))
-        toolbar.grid_columnconfigure(0, weight=1)
+            def quit_app(_icon=None, _item=None):
+                self.events.put({"type": "tray_quit"})
 
-        self.queue_count_label = ctk.CTkLabel(
-            toolbar, text="0 items in queue", font=FONT_SMALL, text_color=MUTED, anchor="w"
-        )
-        self.queue_count_label.grid(row=0, column=0, sticky="w")
+            menu = pystray.Menu(
+                pystray.MenuItem("Show / Hide window", show_hide, default=True),
+                pystray.MenuItem("Pause / Resume queue", pause_resume),
+                pystray.MenuItem("Quit MeTube", quit_app),
+            )
+            self._tray = pystray.Icon("MeTube", image, "MeTube", menu)
+            self._tray.run_detached()
+            log.info("tray icon running")
+        except Exception:  # noqa: BLE001
+            self._tray = None
+            log.info("tray icon could not start", exc_info=True)
 
-        self.cancel_all_button = ctk.CTkButton(
-            toolbar,
-            text="Cancel All",
-            width=110,
-            height=30,
-            font=FONT_BUTTON,
-            fg_color="transparent",
-            border_width=1,
-            border_color=FAILURE,
-            hover_color="#3A2A2C",
-            text_color="#F08A80",
-            command=self.on_cancel_all,
-        )
-        self.cancel_all_button.grid(row=0, column=1)
-
-        # Where the next download goes, on screen.  The folder is remembered
-        # across launches, so without this line the only way to know it is to
-        # open Settings; a click opens the folder itself.
-        self.folder_label = ctk.CTkLabel(
-            toolbar,
-            text="",
-            font=FONT_SMALL,
-            text_color=MUTED,
-            anchor="w",
-            justify="left",
-            cursor="hand2",
-        )
-        self.folder_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        self.folder_label.bind("<Button-1>", lambda _event: self.open_download_folder())
-        self._sync_folder_label()
-
-    def _build_bottom(self, parent) -> None:
-        bottom = ctk.CTkFrame(parent, fg_color="transparent")
-        bottom.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 16))
-        bottom.grid_columnconfigure(0, weight=1)
-
-        self.input_box = PlaceholderTextbox(bottom, placeholder=PLACEHOLDER, height=70)
-        self.input_box.grid(row=0, column=0, columnspan=4, sticky="ew")
-        self.input_box.bind("<Control-Return>", self._on_ctrl_return, add="+")
-
-        self.add_button = ctk.CTkButton(
-            bottom,
-            text="Add to Queue",
-            width=150,
-            height=36,
-            font=FONT_BUTTON,
-            fg_color=ACCENT,
-            hover_color=ACCENT_HOVER,
-            command=self.add_links,
-        )
-        self.add_button.grid(row=1, column=3, sticky="e", pady=(10, 0))
-
-        self.clear_button = ctk.CTkButton(
-            bottom,
-            text="Clear Completed",
-            width=140,
-            height=36,
-            font=FONT_BUTTON,
-            fg_color="transparent",
-            border_width=1,
-            border_color=BORDER,
-            hover_color="#33333C",
-            text_color=TEXT,
-            command=self.on_clear_completed,
-        )
-        self.clear_button.grid(row=1, column=0, sticky="w", pady=(10, 0))
-
-        self.pause_button = ctk.CTkButton(
-            bottom,
-            text="Pause All",
-            width=120,
-            height=36,
-            font=FONT_BUTTON,
-            fg_color="transparent",
-            border_width=1,
-            border_color=BORDER,
-            hover_color="#33333C",
-            text_color=TEXT,
-            command=self.on_toggle_pause,
-        )
-        self.pause_button.grid(row=1, column=1, sticky="w", padx=(8, 0), pady=(10, 0))
-
-        self.engine_hint = ctk.CTkLabel(
-            bottom, text="", font=FONT_SMALL, text_color=MUTED, anchor="e"
-        )
-        self.engine_hint.grid(row=1, column=2, sticky="e", padx=(0, 12), pady=(10, 0))
+    def _stop_tray(self) -> None:
+        if self._tray is not None:
+            try:
+                self._tray.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._tray = None
 
     # ==================================================================
     # startup
     # ==================================================================
     def _maybe_first_run(self) -> None:
         if settings_module.settings_exist() and not self.settings.get("first_run", False):
-            log.info("settings found at %s — skipping first-run dialog", config.settings_path())
+            log.info(
+                "settings found at %s — skipping first-run dialog",
+                config.settings_path(),
+            )
             return
-        # A portable copy must open even when the profile's Downloads folder is
-        # unusable (locked-down or redirected machines), so the picker starts
-        # from a folder that really works here.
         suggested = config.default_download_folder()
         if not config.folder_is_usable(suggested):
             suggested = config.portable_download_folder()
@@ -442,29 +373,37 @@ class App(ctk.CTk):
         self.settings["download_folder"] = str(folder)
         self.settings["first_run"] = False
         settings_module.save_settings(self.settings)
+        self._sync_folder_label()
         log.info("first run complete; download folder = %s", folder)
 
     def _maybe_restore(self) -> None:
         items = store.load_queue()
         if not items:
             return
-        pending = [i for i in items if not _is_done(i)]
-        if not pending:
+        # Requeue before building ``pending``: a failed item is terminal for
+        # _is_done(), so filtering first would hide it and the retry would never
+        # happen.  Requeued items are ordinary queued items from here on.
+        retried = 0
+        if bool(self.settings.get("auto_retry_on_launch", False)):
             for item in items:
-                self.queue_manager.add_item(item)
-            return
-        dialog = RestoreSessionDialog(self, len(pending))
-        self.wait_window(dialog)
-        if dialog.result:
-            for item in items:
-                if not _is_done(item):
-                    item.status = "Queued"
+                if item.status.startswith("Failed"):
+                    item.status = STATUS_QUEUED
                     item.failure_reason = ""
-                self.queue_manager.add_item(item)
-            log.info("restored %s queue items", len(items))
-        else:
-            store.clear_queue()
-            log.info("queue snapshot cleared by user")
+                    retried += 1
+            if retried:
+                log.info("auto-retry: re-queued %s failed item(s)", retried)
+
+        pending = [i for i in items if not _is_done(i)]
+        if pending:
+            dialog = RestoreSessionDialog(self, len(pending), retried)
+            self.wait_window(dialog)
+            if not dialog.result:
+                store.clear_queue()
+                log.info("queue snapshot cleared by user")
+                return
+        for item in items:
+            self.queue_manager.add_item(item)
+        log.info("restored %s queue items", len(items))
 
     def _startup_tasks(self) -> None:
         if not self.autostart:
@@ -482,19 +421,59 @@ class App(ctk.CTk):
             threading.Thread(
                 target=self._validate_engine_async, name="EngineValidate", daemon=True
             ).start()
+            self._maybe_offer_js_runtime()
         else:
             log.warning("engine binaries incomplete at startup — bootstrapping")
             self._start_bootstrap()
 
         if self.settings.get("auto_update_ytdlp", True):
-            self.start_updater(notify_result=False)
+            self._maybe_daily_update()
+
+    def _maybe_daily_update(self) -> None:
+        today = _dt.date.today().isoformat()
+        last = str(self.settings.get("last_ytdlp_check", "") or "")
+        if last == today:
+            log.info("yt-dlp already checked today (%s) - skipping", today)
+            return
+        self._run_updater(manual=False)
 
     def _validate_engine_async(self) -> None:
         results = binaries.validate_all()
         failed = [name for name, (ok, _) in results.items() if not ok]
-        self.events.put({"type": "engine_validated", "failed": failed, "results": {
-            k: v[1] for k, v in results.items()
-        }})
+        self.events.put(
+            {
+                "type": "engine_validated",
+                "failed": failed,
+                "results": {k: v[1] for k, v in results.items()},
+            }
+        )
+
+    def _cookies_configured(self) -> bool:
+        return str(self.settings.get("cookies_browser") or "None") not in ("", "None")
+
+    def _start_js_runtime_bootstrap(self) -> None:
+        """Download deno in the background, reporting progress as it goes."""
+        log.warning(
+            "cookies are configured and no JavaScript runtime is installed - "
+            "downloading deno (~100 MB) so the cookie clients can be used"
+        )
+        self.show_toast("Downloading deno, the JavaScript runtime that cookies "
+                        "need (~100 MB)…", 6000)
+        last = [""]
+
+        def _progress(text: str) -> None:
+            # One event per distinct status/percent, not per 256 KB chunk.
+            if text == last[0]:
+                return
+            last[0] = text
+            self.events.put({"type": "js_runtime_status", "text": text})
+
+        binaries.bootstrap_js_runtime(
+            on_progress=_progress,
+            on_done=lambda ok, message: self.events.put(
+                {"type": "js_runtime_done", "ok": ok, "message": message}
+            ),
+        )
 
     def _start_bootstrap(self) -> None:
         self._set_engine_ready(False, "Preparing engine…")
@@ -510,42 +489,55 @@ class App(ctk.CTk):
     def _set_engine_ready(self, ready: bool, hint: str = "") -> None:
         self.engine_ready = ready
         try:
-            self.add_button.configure(
+            self._views["queue"].add_button.configure(
                 state="normal" if ready else "disabled",
                 text="Add to Queue" if ready else "Preparing engine…",
-                fg_color=ACCENT if ready else "#3A3A42",
             )
-            self.engine_hint.configure(text=hint)
-        except tk.TclError:
-            pass
+            self._views["queue"].engine_hint.configure(text=hint)
+        except Exception:  # noqa: BLE001
+            log.debug("engine hint update failed", exc_info=True)
 
-    def start_updater(self, notify_result: bool = False) -> None:
-        if self._updater_running and not notify_result:
+    # ==================================================================
+    # updater
+    # ==================================================================
+    def _run_updater(self, manual: bool) -> None:
+        if self._updater_running:
+            if manual:
+                self.show_toast("An update check is already running")
             return
+        self._updater_running = True
+        if manual:
+            self.show_toast("Checking for yt-dlp updates…")
 
-        def worker() -> None:
-            self._updater_running = True
-            output = "yt-dlp.exe not found"
-            ytdlp = binaries.resolve_binary(binaries.YTDLP_NAME)
-            try:
-                if ytdlp is not None:
-                    proc = subprocess.run(
-                        [str(ytdlp), "-U"],
-                        capture_output=True,
-                        text=True,
-                        timeout=240,
-                        creationflags=utils.NO_WINDOW,
-                    )
-                    output = ((proc.stdout or "") + (proc.stderr or "")).strip()
-            except Exception as exc:  # noqa: BLE001
-                output = f"yt-dlp update failed: {exc}"
-            finally:
-                self._updater_running = False
+        def on_status(text: str) -> None:
+            self.events.put({"type": "updater_status", "text": text})
+
+        def on_done(ok: bool, message: str) -> None:
             self.events.put(
-                {"type": "updater_done", "output": output[-600:], "notify": notify_result}
+                {"type": "updater_done", "ok": ok, "message": message, "manual": manual}
             )
 
-        threading.Thread(target=worker, name="UpdaterThread", daemon=True).start()
+        updater.run_update(on_status, on_done, manual=manual)
+
+    def check_updates_now(self) -> None:
+        self._run_updater(manual=True)
+
+    def _on_updater_done(self, event: dict) -> None:
+        self._updater_running = False
+        ok = bool(event.get("ok"))
+        message = str(event.get("message") or "")
+        # Record the daily check regardless of outcome.
+        self.settings["last_ytdlp_check"] = _dt.date.today().isoformat()
+        if event.get("manual") or (ok and "up to date" not in message.lower()):
+            settings_module.save_settings(self.settings)
+        if event.get("manual"):
+            if message:
+                messagebox.showinfo("MeTube — yt-dlp update", message)
+        elif ok and message and "up to date" not in message.lower():
+            self.show_toast(message, 5000)
+        log.info("yt-dlp updater finished: %s", message[:300])
+        if self._current_view == "settings":
+            self._views["settings"]._refresh_versions()
 
     # ==================================================================
     # views
@@ -553,15 +545,42 @@ class App(ctk.CTk):
     def show_view(self, name: str) -> None:
         for key, frame in self._views.items():
             if key == name:
-                frame.grid(row=0, column=0, sticky="nsew")
+                frame.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+                self._animate_view_in(frame)
             else:
-                frame.grid_remove()
+                frame.place_forget()
         self._current_view = name
         if name == "history":
-            self.history_view.refresh()
+            self._views["history"].refresh()
         elif name == "settings":
-            self.settings_view.refresh()
+            self._views["settings"].refresh()
+        self.sidebar.set_active(name)
         self._update_counts_ui(self.queue_manager.counts())
+
+    def _animate_view_in(self, frame) -> None:
+        """Subtle rise-in: offset the placed view by a few px and settle.
+
+        Steps are guarded by the current-view name so a late animation tick
+        can never re-place a view that has since been forgotten.
+        """
+        name = self._current_view
+        try:
+            frame.place_configure(y=10)
+            steps = (6, 3, 0)
+            delay = 24
+
+            def step(index=0) -> None:
+                if self._current_view != name or self._closing:
+                    return
+                if index >= len(steps):
+                    frame.place_configure(y=0)
+                    return
+                frame.place_configure(y=steps[index])
+                self._anim_job = self.after(delay, lambda: step(index + 1))
+
+            step()
+        except Exception:  # noqa: BLE001
+            frame.place_configure(y=0)
 
     def show_toast(self, text: str, duration: int = 3200) -> None:
         try:
@@ -570,90 +589,70 @@ class App(ctk.CTk):
             log.debug("toast failed", exc_info=True)
 
     # ==================================================================
-    # dropdown sync (single canonical method + alias -> regression B10)
+    # dropdown sync
     # ==================================================================
     def _sync_main_dropdowns(self) -> None:
-        """Apply settings to the main Format/Quality dropdowns and folder line."""
-        self.format_var.set(self.settings.default_format)
-        self.quality_var.set(self.settings.default_quality)
-        self._sync_quality_state()
-        self._sync_folder_label()
+        try:
+            self._views["queue"].sync_dropdowns()
+        except Exception:  # noqa: BLE001
+            log.debug("dropdown sync failed", exc_info=True)
 
     def download_folder_path(self) -> Path:
-        """The folder the next download will use (absolute, never blank)."""
         return config.resolve_download_folder(self.settings.download_folder)
 
     def _sync_folder_label(self) -> None:
-        """Show the remembered download folder under the queue counter."""
         folder = str(self.download_folder_path())
-        shown = folder if len(folder) <= 72 else "…" + folder[-71:]
+        subfolders = bool(self.settings.get("download_subfolders", True))
+        shown = folder + ("/<format>" if subfolders else "")
+        if len(shown) > 64:
+            shown = "…" + shown[-63:]
         try:
-            self.folder_label.configure(text=f"Saving to  {shown}")
+            self._views["queue"].folder_label.configure(text=f"Saving to  {shown}")
         except (tk.TclError, AttributeError):
             log.debug("could not update the folder label", exc_info=True)
 
     def open_download_folder(self) -> None:
-        """Open the download folder in Explorer (click on the folder line)."""
         folder = self.download_folder_path()
         try:
             folder.mkdir(parents=True, exist_ok=True)
             utils.open_file(folder)
         except Exception as exc:  # noqa: BLE001
-            messagebox.showerror(
-                "MeTube", f"Could not open the download folder:\n{exc}"
-            )
-
-    def sync_main_dropdowns(self) -> None:
-        """Thin alias so every historical call site resolves."""
-        self._sync_main_dropdowns()
+            messagebox.showerror("MeTube", f"Could not open the download folder:\n{exc}")
 
     def on_format_change(self, _value=None) -> None:
-        self._sync_quality_state()
-
-    def _sync_quality_state(self) -> None:
-        """Quality is meaningless for audio: disabled for MP3/M4A (B9)."""
-        if self.format_var.get() == "MP4":
-            self.quality_menu.configure(
-                state="normal",
-                fg_color=ACCENT,
-                button_color=ACCENT_HOVER,
-                text_color="#FFFFFF",
-            )
-        else:
-            self.quality_menu.configure(
-                state="disabled",
-                fg_color="#2E2E36",
-                button_color="#2E2E36",
-                text_color=MUTED,
-            )
-        self.settings_view._sync_quality_state()
+        self._views["queue"].sync_chips()
 
     # ==================================================================
     # adding links
     # ==================================================================
-    def _on_ctrl_return(self, _event=None):
-        self.add_links()
-        return "break"
-
     def add_links(self) -> None:
         if not self.engine_ready:
             self.show_toast("Engine is still preparing…")
             return
-        raw = self.input_box.get_input()
-        # Empty, whitespace, or the hint text itself: do nothing at all.
-        # The hint is normally filtered by PlaceholderTextbox.get_input(), but
-        # checking the literal too means placeholder-only content can never be
-        # submitted even if the internal flag were ever out of sync.
-        if not raw.strip() or raw.strip() == PLACEHOLDER:
+        raw = self._views["queue"].input_box.get_input()
+        if not raw.strip():
             return
-        links = utils.split_links(raw)
+        self._views["queue"].input_box.clear_input()
+        self.add_links_from_text(raw)
+
+    def add_links_from_text(self, text: str) -> None:
+        if not self.engine_ready:
+            self.show_toast("Engine is still preparing…")
+            return
+        links = utils.split_links(text)
         if not links:
             return
-        self.input_box.clear_input()
 
         existing = {i.video_id for i in self.queue_manager.snapshot() if i.video_id}
+        archive_skip = 0
+        if bool(self.settings.get("archive_enabled", False)):
+            archive = store.load_archive()
+        else:
+            archive = set()
+
         added = 0
         playlists = 0
+        queue_view = self._views["queue"]
         for link in links:
             if utils.is_playlist_url(link):
                 self._expand_playlist(link)
@@ -661,11 +660,14 @@ class App(ctk.CTk):
                 continue
             video_id = utils.extract_video_id(link)
             if video_id and video_id in existing:
-                continue  # duplicate: silently skipped
+                continue
+            if video_id and video_id in archive:
+                archive_skip += 1
+                continue
             item = QueueItem(
                 url=utils.canonical_url(video_id) if video_id else link,
-                fmt=self.format_var.get(),
-                quality=self.quality_var.get(),
+                fmt=queue_view.get_format(),
+                quality=queue_view.get_quality(),
                 video_id=video_id,
             )
             self.queue_manager.add_item(item)
@@ -676,24 +678,39 @@ class App(ctk.CTk):
 
         if added:
             self.show_toast(f"Added {added} item{'s' if added != 1 else ''} to the queue")
+        elif archive_skip:
+            self.show_toast(
+                f"Skipped {archive_skip} already-downloaded "
+                f"item{'s' if archive_skip != 1 else ''} (archive)"
+            )
         elif not playlists:
             self.show_toast("Those links are already in the queue")
 
     def _expand_playlist(self, url: str) -> None:
         def worker() -> None:
             try:
-                ids = downloader.expand_playlist(url)
+                settings = self.settings.as_dict()
+                ids = downloader.expand_playlist(url, settings=settings)
                 self.events.put({"type": "playlist_expanded", "url": url, "ids": ids})
             except Exception as exc:  # noqa: BLE001
-                self.events.put({"type": "playlist_failed", "url": url, "error": str(exc)})
+                self.events.put(
+                    {"type": "playlist_failed", "url": url, "error": str(exc)}
+                )
 
         threading.Thread(target=worker, name="PlaylistExpand", daemon=True).start()
 
     # ==================================================================
-    # card actions
+    # queue actions
     # ==================================================================
-    def _item(self, item_id: str):
-        return self.queue_manager.find(item_id)
+    def on_start_queue(self) -> None:
+        if not self.engine_ready:
+            self.show_toast("Engine is still preparing…")
+            return
+        self.queue_manager.start_queue()
+        self._update_counts_ui(self.queue_manager.counts())
+
+    def commit_reorder(self, order: list[str]) -> None:
+        self.queue_manager.reorder_queue(order)
 
     def on_pause(self) -> None:
         self.queue_manager.pause_all()
@@ -750,40 +767,13 @@ class App(ctk.CTk):
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("MeTube", f"Could not open the folder:\n{exc}")
 
-    def on_show_history_item(self, file_path: str) -> None:  # pragma: no cover
-        self._reveal(file_path)
-
-    def load_history_thumb(self, path: str):
-        cached = self._history_thumbs.get(path)
-        if cached is not None:
-            return cached
-        try:
-            from PIL import Image, ImageOps
-
-            with Image.open(path) as raw:
-                image = ImageOps.fit(raw.convert("RGB"), (64, 36))
-            ctk_image = ctk.CTkImage(light_image=image, dark_image=image, size=(64, 36))
-        except Exception:  # noqa: BLE001
-            return None
-        self._history_thumbs[path] = ctk_image
-        return ctk_image
-
     # ==================================================================
     # settings actions
     # ==================================================================
     def apply_settings(self, values: dict) -> bool:
-        """Persist settings and report whether the chosen folder was accepted.
-
-        Settings are saved immediately (they must survive a crash and the next
-        launch).  When the chosen folder cannot be created or written here, the
-        download folder is replaced with the app-folder one instead of being
-        stored broken - the caller tells the user, and every later download has
-        somewhere real to go.
-        """
+        cookies_were = str(self.settings.get("cookies_browser", "None"))
         for key, value in values.items():
             self.settings[key] = value
-        # Store the resolved, absolute folder: a relative value would otherwise
-        # be handed to yt-dlp and land somewhere else (see config).
         folder = config.resolve_download_folder(self.settings.download_folder)
         accepted = config.folder_is_usable(folder)
         if accepted:
@@ -791,14 +781,29 @@ class App(ctk.CTk):
         else:
             fallback = config.portable_download_folder()
             log.warning(
-                "chosen download folder %s is not usable here - using %s", folder, fallback
+                "chosen download folder %s is not usable here - using %s",
+                folder,
+                fallback,
             )
             self.settings["download_folder"] = str(fallback)
         self.settings["first_run"] = False
+        # Turning cookies on is the go-ahead for the runtime download: waiting
+        # for the next launch would just fail the first cookie download.
+        start_runtime = (
+            cookies_were == "None"
+            and self._cookies_configured()
+            and not binaries.has_js_runtime()
+        )
+        if start_runtime:
+            self.settings["js_runtime_state"] = "accepted"
         settings_module.save_settings(self.settings)
         keepawake.set_enabled(bool(self.settings.get("keep_awake", True)))
+        self.queue_manager.refresh_settings()
         self._sync_main_dropdowns()
+        self._sync_folder_label()
         log.info("settings saved; download folder = %s", self.settings.download_folder)
+        if start_runtime:
+            self._start_js_runtime_bootstrap()
         return accepted
 
     def reset_settings(self) -> None:
@@ -812,8 +817,8 @@ class App(ctk.CTk):
         self.settings = settings_module.load_settings()
         self.settings["first_run"] = True
         self._sync_main_dropdowns()
-        self.settings_view.refresh()
-        self.show_view("main")
+        self._views["settings"].refresh()
+        self.show_view("queue")
         self.show_toast("Settings reset — the picker appears on next launch")
 
     def open_logs_folder(self) -> None:
@@ -824,13 +829,14 @@ class App(ctk.CTk):
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("MeTube", f"Could not open logs folder:\n{exc}")
 
-    def check_updates_now(self) -> None:
-        self.show_toast("Checking for yt-dlp updates…")
-        self.start_updater(notify_result=True)
-
     def redownload_components(self) -> None:
+        extra = (
+            " and the JavaScript runtime used for browser cookies"
+            if self._cookies_configured()
+            else ""
+        )
         if not messagebox.askyesno(
-            "MeTube", "Re-download yt-dlp and ffmpeg into data\\bin?"
+            "MeTube", f"Re-download yt-dlp and ffmpeg{extra} into the data folder?"
         ):
             return
         self._start_bootstrap()
@@ -854,7 +860,7 @@ class App(ctk.CTk):
             except Exception:  # noqa: BLE001 - one bad event must not kill the UI
                 log.exception("event handler failed: %s", event.get("type"))
             processed += 1
-        self.after(100, self._poll_events)
+        self._poll_job = self.after(100, self._poll_events)
 
     def _handle_event(self, event: dict) -> None:
         handler = {
@@ -863,8 +869,11 @@ class App(ctk.CTk):
             "item_metadata": self._on_item_metadata,
             "item_removed": self._on_item_removed,
             "queue_changed": lambda e: self._update_counts_ui(e["counts"]),
+            "queue_reordered": self._on_queue_reordered,
             "queue_finished": self._on_queue_finished,
-            "engine_idle": lambda e: self._update_pause_button(),
+            "engine_state": lambda e: self._update_counts_ui(
+                self.queue_manager.counts()
+            ),
             "thumb_ready": self._on_thumb_ready,
             "playlist_expanded": self._on_playlist_expanded,
             "playlist_failed": lambda e: self.show_toast(
@@ -872,17 +881,42 @@ class App(ctk.CTk):
             ),
             "bootstrap_status": lambda e: self._set_engine_ready(False, e["text"]),
             "bootstrap_done": self._on_bootstrap_done,
+            "js_runtime_done": self._on_js_runtime_done,
+            "js_runtime_status": self._on_js_runtime_status,
             "engine_validated": self._on_engine_validated,
+            "updater_status": lambda e: self._set_engine_hint(e["text"]),
             "updater_done": self._on_updater_done,
+            "tray_toggle": lambda e: self._tray_toggle(),
+            "tray_pause": lambda e: self.on_toggle_pause(),
+            "tray_quit": lambda e: self._on_close(force=True),
         }.get(event.get("type"))
         if handler is not None:
             handler(event)
 
+    def _set_engine_hint(self, text: str) -> None:
+        try:
+            self._views["queue"].engine_hint.configure(text=text)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _on_item_added(self, event: dict) -> None:
         item = QueueItem.from_dict(event["item"])
-        self._ensure_card(item)
+        queue_view = self._views["queue"]
+        self._ensure_card(item, queue_view)
         self._update_empty_state()
         self._update_counts_ui(self.queue_manager.counts())
+
+    def _ensure_card(self, item: QueueItem, queue_view) -> None:
+        card = queue_view.ensure_card(item, self.cards)
+        if item.thumbnail:
+            self._request_thumbnail(item, card)
+
+    def _request_thumbnail(self, item: QueueItem, card) -> None:
+        cached = self._thumb_images.get(item.thumbnail)
+        if cached is not None:
+            card.set_thumbnail(cached)
+            return
+        self.thumb_loader.request(item.id, item.thumbnail)
 
     def _on_item_updated(self, event: dict) -> None:
         fields = dict(event["fields"])
@@ -912,29 +946,106 @@ class App(ctk.CTk):
         card.item = item
         card.refresh()
         if item.thumbnail:
-            self.request_thumbnail(item, card)
+            self._request_thumbnail(item, card)
 
     def _on_item_removed(self, event: dict) -> None:
-        card = self.cards.pop(event["id"], None)
-        if card is not None:
-            card.destroy()
+        self._views["queue"].remove_card(event["id"], self.cards)
         self._update_empty_state()
         self._update_counts_ui(self.queue_manager.counts())
+
+    def _on_queue_reordered(self, event: dict) -> None:
+        self._views["queue"].regrid(self.cards, event.get("order"))
 
     def _on_queue_finished(self, event: dict) -> None:
         completed = int(event.get("completed", 0))
         failed = int(event.get("failed", 0))
         notify.queue_finished(
-            completed, failed, enabled=bool(self.settings.get("finish_notification", True))
+            completed,
+            failed,
+            enabled=bool(self.settings.get("finish_notification", True)),
         )
-        self.show_toast(f"Queue finished: {completed} completed, {failed} failed.", 5000)
+        sound.play_finish_chime(enabled=bool(self.settings.get("finish_sound", True)))
+        self.show_toast(
+            f"Queue finished: {completed} completed, {failed} failed.", 5000
+        )
         self._update_pause_button()
+
+    def _maybe_offer_js_runtime(self) -> None:
+        """Ask once about (or reuse an earlier answer for) the deno download."""
+        installed = binaries.has_js_runtime()
+        state = str(self.settings.get("js_runtime_state", "unset") or "unset")
+        action = js_runtime_action(self._cookies_configured(), installed, state)
+        if action == JS_RUNTIME_SKIP:
+            log.info(
+                "cookie support: no runtime download at launch "
+                "(state=%s, installed=%s)",
+                state,
+                installed,
+            )
+            return
+        if action == JS_RUNTIME_ASK:
+            if not messagebox.askyesno(
+                "MeTube — cookie support",
+                "Browser cookies need the deno JavaScript runtime (about 100 MB) "
+                "to solve YouTube's challenge.\n\nDownload it now? You can also "
+                "retry later from Settings → Re-download engine.",
+            ):
+                self.settings["js_runtime_state"] = "declined"
+                settings_module.save_settings(self.settings)
+                log.info("cookie support: download declined - not asking again")
+                self._refresh_cookie_note()
+                return
+            self.settings["js_runtime_state"] = "accepted"
+            settings_module.save_settings(self.settings)
+        self._start_js_runtime_bootstrap()
+
+    def _refresh_cookie_note(self) -> None:
+        """Re-read the runtime state shown under Settings -> Cookies."""
+        try:
+            self._views["settings"].update_cookie_note()
+        except Exception:  # noqa: BLE001 - the note is cosmetic
+            log.debug("cookie note refresh failed", exc_info=True)
+
+    def _on_js_runtime_status(self, event: dict) -> None:
+        try:
+            self._views["settings"].set_cookie_download(str(event.get("text") or ""))
+        except Exception:  # noqa: BLE001 - the note is cosmetic
+            log.debug("cookie progress update failed", exc_info=True)
+
+    def _on_js_runtime_done(self, event: dict) -> None:
+        try:
+            self._views["settings"].set_cookie_download("")
+        except Exception:  # noqa: BLE001
+            log.debug("cookie progress clear failed", exc_info=True)
+        if event.get("ok"):
+            self.settings["js_runtime_state"] = "accepted"
+            settings_module.save_settings(self.settings)
+            log.info("cookie support ready: JavaScript runtime installed")
+            self._refresh_cookie_note()
+            self.show_toast("Cookie support ready")
+            return
+        # A failed download is not retried on the next launch; Re-download
+        # engine is the explicit way to try again.
+        self.settings["js_runtime_state"] = "failed"
+        settings_module.save_settings(self.settings)
+        log.error("JavaScript runtime download failed: %s", event.get("message"))
+        self._refresh_cookie_note()
+        self.show_toast(
+            "Cookie support could not be installed - untick Settings → Cookies, "
+            "or retry Re-download engine",
+            7000,
+        )
 
     def _on_bootstrap_done(self, event: dict) -> None:
         if event.get("ok"):
             self._set_engine_ready(True)
             self.show_toast("Engine ready")
             log.info("engine bootstrap succeeded")
+            if self._cookies_configured() and not binaries.has_js_runtime():
+                # The user just asked for a re-download, so no second prompt.
+                self.settings["js_runtime_state"] = "accepted"
+                settings_module.save_settings(self.settings)
+                self._start_js_runtime_bootstrap()
             return
         self._set_engine_ready(False, "Engine unavailable")
         log.error("engine bootstrap failed: %s", event.get("message"))
@@ -954,39 +1065,46 @@ class App(ctk.CTk):
         else:
             log.info("engine validation passed: %s", event.get("results"))
 
-    def _on_updater_done(self, event: dict) -> None:
-        output = (event.get("output") or "").strip()
-        log.info("yt-dlp updater finished: %s", output.replace("\n", " | ")[:400])
-        if event.get("notify"):
-            messagebox.showinfo("MeTube — yt-dlp update", output or "No output.")
-
     def _on_playlist_expanded(self, event: dict) -> None:
         ids = event.get("ids") or []
+        queue_view = self._views["queue"]
         existing = {i.video_id for i in self.queue_manager.snapshot() if i.video_id}
+        archive = (
+            store.load_archive()
+            if bool(self.settings.get("archive_enabled", False))
+            else set()
+        )
         added = 0
+        skipped = 0
         for video_id in ids:
             if video_id in existing:
                 continue
+            if video_id in archive:
+                skipped += 1
+                continue
             item = QueueItem(
                 url=utils.canonical_url(video_id),
-                fmt=self.format_var.get(),
-                quality=self.quality_var.get(),
+                fmt=queue_view.get_format(),
+                quality=queue_view.get_quality(),
                 video_id=video_id,
             )
             self.queue_manager.add_item(item)
             existing.add(video_id)
             self.metadata.submit(item.id, item.url)
             added += 1
-        self.show_toast(f"Added {added} videos from playlist")
+        message = f"Added {added} videos from playlist"
+        if skipped:
+            message += f" ({skipped} skipped by archive)"
+        self.show_toast(message)
 
     def _on_thumb_ready(self, event: dict) -> None:
         image = event.get("image")
         if image is None:
             return
         try:
-            ctk_image = ctk.CTkImage(
-                light_image=image, dark_image=image, size=image.size
-            )
+            from customtkinter import CTkImage
+
+            ctk_image = CTkImage(light_image=image, size=image.size)
         except Exception:  # noqa: BLE001
             return
         self._thumb_images[event.get("path") or event["id"]] = ctk_image
@@ -994,75 +1112,63 @@ class App(ctk.CTk):
         if card is not None:
             card.set_thumbnail(ctk_image)
 
+    def _tray_toggle(self) -> None:
+        try:
+            if self.state() == "withdrawn":
+                self.deiconify()
+                self.lift()
+            else:
+                self.withdraw()
+        except tk.TclError:
+            pass
+
     def _on_second_instance(self) -> None:
         try:
             self.deiconify()
             self.lift()
             self.focus_force()
             self.attributes("-topmost", True)
-            self.after(400, lambda: self.attributes("-topmost", False))
+            self._topmost_job = self.after(
+                400, lambda: self.attributes("-topmost", False)
+            )
         except tk.TclError:
             pass
 
     # ==================================================================
     # cards / counts
     # ==================================================================
-    def _ensure_card(self, item: QueueItem) -> QueueCard:
-        card = self.cards.get(item.id)
-        if card is not None:
-            return card
-        card = QueueCard(self.queue_frame, item, self)
-        card.grid(row=len(self.cards) + 1, column=0, sticky="ew", pady=4, padx=2)
-        self.cards[item.id] = card
-        if item.thumbnail:
-            self.request_thumbnail(item, card)
-        return card
-
-    def request_thumbnail(self, item: QueueItem, card: QueueCard) -> None:
-        cached = self._thumb_images.get(item.thumbnail)
-        if cached is not None:
-            card.set_thumbnail(cached)
-            return
-        self.thumb_loader.request(item.id, item.thumbnail)
-
     def _update_empty_state(self) -> None:
-        has_cards = bool(self.cards)
-        try:
-            if has_cards:
-                self.empty_label.grid_remove()
-            else:
-                self.empty_label.grid(row=0, column=0, pady=40)
-        except tk.TclError:
-            pass
+        self._views["queue"].set_empty_state(not self.cards)
 
     def _update_counts_ui(self, counts: dict) -> None:
-        total = counts.get("total", 0)
-        completed = counts.get("completed", 0)
         try:
-            self.progress_label.configure(text=f"{completed} of {total} complete")
-            self.queue_count_label.configure(
-                text=f"{total} item{'s' if total != 1 else ''} in queue"
+            self._views["queue"].update_stats(
+                counts, self.queue_manager.aggregate_speed()
             )
-            self.overall_bar.set((completed / total) if total else 0.0)
-        except tk.TclError:
-            pass
+            self._sync_folder_label()
+        except Exception:  # noqa: BLE001
+            log.debug("counts update failed", exc_info=True)
 
     def _update_pause_button(self) -> None:
-        paused = self.queue_manager.is_paused()
-        try:
-            self.pause_button.configure(text="Resume All" if paused else "Pause All")
-        except tk.TclError:
-            pass
+        self._update_counts_ui(self.queue_manager.counts())
 
     # ==================================================================
     # shutdown
     # ==================================================================
-    def _on_close(self) -> None:
+    def _save_geometry(self) -> None:
+        try:
+            if bool(self.settings.get("remember_window", True)):
+                self.settings["window_geometry"] = self.geometry()
+                settings_module.save_settings(self.settings)
+        except Exception:  # noqa: BLE001
+            log.debug("could not save geometry", exc_info=True)
+
+    def _on_close(self, force: bool = False) -> None:
         if self._closing:
             return
         counts = self.queue_manager.counts()
         busy = counts.get("active", 0) > 0 or counts.get("pending", 0) > 0
-        if busy:
+        if busy and not force:
             if not messagebox.askyesno(
                 "MeTube",
                 "Downloads are still running. Quit anyway?\n\n"
@@ -1071,6 +1177,7 @@ class App(ctk.CTk):
                 return
         self._closing = True
         log.info("shutting down")
+        self._save_geometry()
         try:
             self.queue_manager.shutdown()
         except Exception:  # noqa: BLE001
@@ -1083,8 +1190,27 @@ class App(ctk.CTk):
             self.metadata.stop()
         except Exception:  # noqa: BLE001
             pass
+        self._stop_tray()
         keepawake.release()
+        single_instance.cleanup()
+        self._cancel_timers()
         self.destroy()
+
+    def _cancel_timers(self) -> None:
+        """Cancel our own timers so they cannot fire on a destroyed widget.
+
+        customtkinter's loop timers are deliberately left alone: CTk.destroy()
+        deletes their commands itself, and cancelling them here made it raise
+        "can't delete Tcl command".
+        """
+        for job in (self._poll_job, self._topmost_job, self._anim_job):
+            if not job:
+                continue
+            try:
+                self.after_cancel(job)
+            except tk.TclError:
+                pass
+        self._poll_job = self._topmost_job = self._anim_job = None
 
     # ------------------------------------------------------------------
     def report_callback_exception(self, exc_type, exc_value, exc_tb) -> None:
@@ -1093,24 +1219,53 @@ class App(ctk.CTk):
 
 
 def _is_done(item: QueueItem) -> bool:
-    return item.status == STATUS_COMPLETED or item.status.startswith("Failed") or item.status == "Cancelled"
+    return (
+        item.status == STATUS_COMPLETED
+        or item.status.startswith("Failed")
+        or item.status == "Cancelled"
+    )
+
+
+JS_RUNTIME_SKIP = "skip"
+JS_RUNTIME_ASK = "ask"
+JS_RUNTIME_DOWNLOAD = "download"
+
+
+def js_runtime_action(cookies_on: bool, installed: bool, state: str) -> str:
+    """What to do about the deno runtime at launch.
+
+    The ~100 MB download is asked about once.  A decline, or a failed download,
+    is remembered: the next launch stays silent and only "Re-download engine"
+    (which sets the state back to accepted) tries again.
+    """
+    if not cookies_on or installed:
+        return JS_RUNTIME_SKIP
+    if state in ("declined", "failed"):
+        return JS_RUNTIME_SKIP
+    if state == "unset":
+        return JS_RUNTIME_ASK
+    return JS_RUNTIME_DOWNLOAD
 
 
 # ======================================================================
 # entry point
 # ======================================================================
 def _set_dpi_awareness() -> None:
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:  # noqa: BLE001
+    if os.name == "nt":
         try:
-            ctypes.windll.user32.SetProcessDPIAware()
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
         except Exception:  # noqa: BLE001
-            pass
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def main() -> int:
     _set_dpi_awareness()
+    fonts.ensure_fonts()
     logger.setup_logging()
     logger.install_excepthooks()
 
@@ -1130,7 +1285,7 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except SystemExit:
         raise
-    except BaseException as exc:  # noqa: BLE001 - last line of defence (B11)
+    except BaseException as exc:  # noqa: BLE001 - last line of defence
         body = logger.log_crash("__main__", exc)
         logger._message_box(
             "MeTube could not start",

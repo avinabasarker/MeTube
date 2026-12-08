@@ -1,4 +1,4 @@
-"""Shared helpers: filename sanitising, cross-drive safe moves, URL parsing.
+"""Shared helpers: filename sanitising, safe moves, URL parsing, OS openers.
 
 There is exactly ONE sanitizer in this codebase (regression B: "one
 sanitizer"); the outtmpl builder, the collision pre-scan and the fallback
@@ -60,7 +60,7 @@ JUNK_EXTENSIONS = (".part", ".ytdl", ".tmp", ".temp")
 
 
 def sanitize_filename(name: str, max_length: int = MAX_FILENAME_BASE) -> str:
-    """Strip characters Windows forbids and cap the length."""
+    """Strip characters Windows forbids (safe on every platform) and cap length."""
     if not name:
         return "video"
     cleaned = _INVALID_CHARS.sub("", str(name))
@@ -72,7 +72,7 @@ def sanitize_filename(name: str, max_length: int = MAX_FILENAME_BASE) -> str:
 
 
 def unique_path(folder: Path, base: str, suffix: str) -> Path:
-    """Return a non-colliding ``folder\\base.suffix`` (``base (1).suffix`` ...)."""
+    """Return a non-colliding ``folder/base.suffix`` (``base (1).suffix`` ...)."""
     folder = Path(folder)
     candidate = folder / f"{base}{suffix}"
     index = 1
@@ -83,22 +83,26 @@ def unique_path(folder: Path, base: str, suffix: str) -> Path:
 
 
 # --------------------------------------------------------------------------
-# cross-drive safe file operations  (regression B3: os.replace WinError 17)
+# safe file operations
 # --------------------------------------------------------------------------
 
 
 def safe_move(src: str | os.PathLike, dst: str | os.PathLike) -> Path:
-    """Move ``src`` to ``dst`` even across volumes.
+    """Move ``src`` to ``dst`` even across filesystems.
 
-    ``os.replace`` raises WinError 17 across volumes, so we copy to a sibling
-    ``.tmp`` on the destination volume, atomically replace, then drop the
-    source.
+    ``os.replace`` raises EXDEV across filesystems (WinError 17 on Windows),
+    so we copy to a sibling ``.tmp`` on the destination volume, atomically
+    replace, then drop the source.
     """
     src_path = Path(src)
     dst_path = Path(dst)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if src_path.resolve() == dst_path.resolve():
+    try:
+        same = src_path.resolve() == dst_path.resolve()
+    except OSError:
+        same = False
+    if same:
         return dst_path
 
     tmp_path = dst_path.with_name(dst_path.name + ".tmp")
@@ -224,13 +228,7 @@ def humanize_duration(seconds) -> str:
 
 
 def free_space_bytes(path: str | os.PathLike) -> int | None:
-    """Free bytes on the volume that holds ``path`` (None when unknown).
-
-    Used before a download or an engine bootstrap starts, so the user gets a
-    sentence they can act on instead of a raw ``[Errno 28]`` from deep inside
-    a tool (measured the hard way: a full C: made yt-dlp and the app fail with
-    messages nobody could act on).
-    """
+    """Free bytes on the filesystem that holds ``path`` (None when unknown)."""
     try:
         return int(shutil.disk_usage(Path(path)).free)
     except OSError:
@@ -242,14 +240,96 @@ def human_mb(size: int) -> str:
     return f"{max(0, int(size)) // (1024 * 1024)} MB"
 
 
+_SPEED_RE = re.compile(
+    r"~?\s*([0-9]*\.?[0-9]+)\s*(KiB|MiB|GiB|TiB|K|M|G|T|B?)i?B?/?s",
+    re.IGNORECASE,
+)
+_SPEED_MULT = {
+    "": 1.0,
+    "b": 1.0,
+    "kib": 1024.0,
+    "k": 1024.0,
+    "mib": 1024.0**2,
+    "m": 1024.0**2,
+    "gib": 1024.0**3,
+    "g": 1024.0**3,
+    "tib": 1024.0**4,
+    "t": 1024.0**4,
+}
+
+
+def speed_to_bytes_per_second(text: str) -> float:
+    """Parse a yt-dlp speed token (``2.35MiB/s``, ``912.5KiB/s``) to bytes/s.
+
+    Returns 0.0 when the value is unknown (``~``, ``N/A``, blank), so callers
+    can sum the speeds of all active downloads safely.
+    """
+    if not text:
+        return 0.0
+    match = _SPEED_RE.search(text)
+    if not match:
+        return 0.0
+    try:
+        value = float(match.group(1))
+    except ValueError:
+        return 0.0
+    return value * _SPEED_MULT.get(match.group(2).lower(), 1.0)
+
+
+def humanize_speed(bytes_per_second: float) -> str:
+    """Bytes/s -> ``2.35 MiB/s`` style text."""
+    value = float(max(0.0, bytes_per_second))
+    if value <= 0:
+        return ""
+    for unit, factor in (("B", 1.0), ("KiB", 1024.0), ("MiB", 1024.0**2), ("GiB", 1024.0**3)):
+        if value < factor * 1024 or unit == "GiB":
+            if unit == "B":
+                return f"{value:.0f} {unit}/s"
+            return f"{value / factor:.2f} {unit}/s"
+    return ""
+
+
+def _dbus_reveal(file_path: Path) -> bool:
+    """Ask the active file manager to reveal a file (Freedesktop FileManager1)."""
+    try:
+        subprocess.Popen(
+            [
+                "dbus-send",
+                "--session",
+                "--dest=org.freedesktop.FileManager1",
+                "--type=method_call",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+                f"array:string:file://{file_path.resolve()}",
+                "string:",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **no_window_kwargs(),
+        )
+        return True
+    except Exception:  # noqa: BLE001 - reveal is best effort
+        return False
+
+
 def open_in_explorer(path: str) -> None:
-    """Reveal a file in Explorer with it selected (never silently no-op)."""
+    """Reveal a file (or folder) in the platform file manager.
+
+    Windows selects the file in Explorer; macOS reveals in Finder; on Linux
+    the freedesktop FileManager1 interface is tried first and xdg-open of the
+    parent folder is the fallback.
+    """
     target = Path(path)
     if os.name == "nt":
         subprocess.Popen(["explorer", "/select,", str(target)])
-    elif sys.platform == "darwin":
+        return
+    if sys.platform == "darwin":
         subprocess.Popen(["open", "-R", str(target)])
-    else:
+        return
+    if target.is_dir():
+        subprocess.Popen(["xdg-open", str(target)])
+        return
+    if not _dbus_reveal(target):
         subprocess.Popen(["xdg-open", str(target.parent)])
 
 

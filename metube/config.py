@@ -1,8 +1,14 @@
-"""Central path resolution.
+"""Central path resolution (cross-platform).
 
 This module is the ONE place that decides where the app lives and where its
 data lives.  Nothing else in the codebase may build a ``data`` path itself
 (regression guarantee B12: two competing data folders).
+
+Resolution order for the data directory:
+  1. ``METUBE_DATA_DIR`` environment variable (portable / test override)
+  2. ``<app_dir>/data`` when that folder is writable (portable installs)
+  3. OS profile location: ``%APPDATA%/MeTube`` (Windows) or
+     ``$XDG_DATA_HOME/MeTube`` -> ``~/.local/share/MeTube`` (Linux)
 """
 
 from __future__ import annotations
@@ -27,7 +33,7 @@ def is_frozen() -> bool:
 
 
 def app_dir() -> Path:
-    """Folder containing MeTube.exe (frozen) or the project root (source)."""
+    """Folder containing the MeTube executable (frozen) or the project root."""
     if is_frozen():
         return Path(sys.executable).resolve().parent
     return PROJECT_ROOT
@@ -59,6 +65,17 @@ def _is_writable(directory: Path) -> bool:
         return False
 
 
+def _profile_data_root() -> Path:
+    """The OS-appropriate per-user application data root."""
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(appdata) / "MeTube"
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg and xdg.strip():
+        return Path(xdg).expanduser() / "MeTube"
+    return Path.home() / ".local" / "share" / "MeTube"
+
+
 def _resolve_data_dir() -> tuple[Path, str]:
     override = os.environ.get("METUBE_DATA_DIR")
     if override:
@@ -66,13 +83,13 @@ def _resolve_data_dir() -> tuple[Path, str]:
     primary = app_dir() / "data"
     if _is_writable(primary):
         return primary, "app_dir/data"
-    fallback_root = Path(os.environ.get("APPDATA") or Path.home())
-    fallback = fallback_root / "MeTube"
+    fallback = _profile_data_root()
     try:
         fallback.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
-    return fallback, "appdata fallback (app_dir not writable)"
+    label = "appdata fallback" if os.name == "nt" else "xdg data fallback"
+    return fallback, f"{label} (app_dir not writable)"
 
 
 def data_dir() -> Path:
@@ -100,6 +117,10 @@ def history_path() -> Path:
     return data_dir() / "history.json"
 
 
+def archive_path() -> Path:
+    return data_dir() / "archive.txt"
+
+
 def thumbs_dir() -> Path:
     return data_dir() / "thumbs"
 
@@ -108,13 +129,17 @@ def logs_dir() -> Path:
     return data_dir() / "logs"
 
 
+def sounds_dir() -> Path:
+    return data_dir() / "sounds"
+
+
 def data_bin_dir() -> Path:
     """Auto-downloaded engine binaries."""
     return data_dir() / "bin"
 
 
 def bundled_bin_dir() -> Path:
-    """Shipped engine binaries, next to MeTube.exe."""
+    """Shipped engine binaries, next to the MeTube executable."""
     return app_dir() / "bin"
 
 
@@ -128,10 +153,9 @@ def resolve_download_folder(folder: str | Path) -> Path:
     A relative value (``downloads``, ``.media``, typed into the Settings box)
     must never reach yt-dlp as a relative ``-o`` template: yt-dlp resolves that
     against its own working directory and drops a leading dot, so the files
-    land in a folder the user never chose while the chosen folder stays empty
-    (measured: ``.e2e\\ladder\\rel`` -> ``e2e\\ladder\\rel``).  Relative paths
-    are therefore read as relative to the MeTube folder, which is where a
-    portable copy keeps everything else.
+    land in a folder the user never chose while the chosen folder stays empty.
+    Relative paths are therefore read as relative to the MeTube folder, which
+    is where a portable copy keeps everything else.
     """
     path = Path(str(folder or "").strip()).expanduser()
     if not str(path):
@@ -155,11 +179,8 @@ def portable_download_folder() -> Path:
     """The download folder that travels with the app.
 
     Used when the remembered folder cannot be reached - the classic case is a
-    ``data\\settings.json`` copied from another PC, whose folder was on a drive
-    letter or user profile that does not exist here. The app stays usable and
-    keeps its downloads inside its own folder instead of failing every
-    download. Falls back to the data folder when the app folder is read-only
-    (e.g. run from a CD or a locked-down Program Files).
+    ``data/settings.json`` copied from another machine.  Falls back to the
+    data folder when the app folder is read-only.
     """
     candidate = app_dir() / "downloads"
     if _is_writable(candidate):

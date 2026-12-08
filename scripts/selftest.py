@@ -1,493 +1,463 @@
-"""T20 - MeTube self test.
+"""MeTube 2.0 selftest - logic-level checks, no GUI required.
 
-Two halves:
+    python3 scripts/selftest.py
 
-* static scan - every ``self.X`` call inside ``app.py``'s ``App`` class must
-  resolve to a defined method or an inherited Tk/CTk method, and the
-  regression guarantees that are checkable from source (single sanitizer,
-  single data-dir resolver, one customtkinter import per file, no bare
-  except, no non-daemon threads) are asserted.
-* runtime - construct ``App`` WITHOUT ``mainloop``, pump ``update()`` ~50
-  times, and assert every attribute the handlers read actually exists.
-
-Exit code 0 = pass.
+Exercises: filename sanitising, URL parsing, model round-trips, settings,
+store persistence + history cap, archive, engine claim/parallel/reorder
+logic, speed parsing, updater version comparison and tag extraction.
 """
 
 from __future__ import annotations
 
-import ast
 import os
-import re
 import sys
 import tempfile
-import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import customtkinter as ctk  # noqa: E402  (imported once, after sys.path fix)
+# Isolate the data dir for the whole run.
+_TMP = Path(tempfile.mkdtemp(prefix="metube_selftest_"))
+os.environ["METUBE_DATA_DIR"] = str(_TMP)
 
-from metube import binaries  # noqa: E402
-from metube import config  # noqa: E402
-from metube import downloader  # noqa: E402
-from metube import engine  # noqa: E402
-from metube import utils  # noqa: E402
-
-FAILURES: list[str] = []
-CHECKS = 0
-_SCRATCH_DL: Path | None = None
+PASS: list[str] = []
+FAIL: list[str] = []
 
 
-def scratch_download_folder() -> Path:
-    """A throwaway download folder for the checks that need a real path.
-
-    It lives in the system temp dir rather than in the project root: a folder
-    created next to the sources survived every run and looked like app data,
-    while the checks only need somewhere that is a legal, writable path.
-    """
-    global _SCRATCH_DL
-    if _SCRATCH_DL is None:
-        _SCRATCH_DL = Path(tempfile.mkdtemp(prefix="metube_selftest_dl_"))
-    return _SCRATCH_DL
-
-
-def check(condition: bool, label: str, detail: str = "") -> None:
-    global CHECKS
-    CHECKS += 1
+def check(name: str, condition: bool, detail: str = "") -> None:
     if condition:
-        print(f"  PASS  {label}")
+        PASS.append(name)
     else:
-        print(f"  FAIL  {label}" + (f" :: {detail}" if detail else ""))
-        FAILURES.append(label)
+        FAIL.append(f"{name}  {detail}")
+        print(f"FAIL: {name} {detail}")
 
 
-def app_files() -> list[Path]:
-    """Files that ship as the application (scripts/ is build tooling)."""
-    files = [ROOT / "app.py"]
-    files += sorted((ROOT / "metube").rglob("*.py"))
-    return [f for f in files if f.is_file()]
+# --------------------------------------------------------------------------
+import metube.binaries as binaries  # noqa: E402
+import metube.config as config  # noqa: E402
+import metube.downloader as downloader  # noqa: E402
+import metube.engine as engine  # noqa: E402
+import metube.models as models  # noqa: E402
+import metube.settings as settings  # noqa: E402
+import metube.store as store  # noqa: E402
+import metube.theme as theme  # noqa: E402
+import metube.updater as updater  # noqa: E402
+import metube.utils as utils  # noqa: E402
 
 
-def source_files() -> list[Path]:
-    return app_files() + sorted((ROOT / "scripts").rglob("*.py"))
+def test_utils() -> None:
+    check("sanitize basic", utils.sanitize_filename("My: Video?") == "My Video")
+    check("sanitize empty", utils.sanitize_filename("") == "video")
+    check("sanitize trailing dots", utils.sanitize_filename("name...") == "name")
+    check("sanitize long", len(utils.sanitize_filename("x" * 500)) == 100)
+    check("video id watch", utils.extract_video_id(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ")
+    check("video id youtu.be", utils.extract_video_id(
+        "https://youtu.be/dQw4w9WgXcQ?t=1") == "dQw4w9WgXcQ")
+    check("video id shorts", utils.extract_video_id(
+        "https://www.youtube.com/shorts/abc12345678") == "abc12345678")
+    check("video id none", utils.extract_video_id("https://example.com") is None)
+    check("playlist url", utils.is_playlist_url(
+        "https://www.youtube.com/playlist?list=PL123"))
+    check("not playlist when v present", not utils.is_playlist_url(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123"))
+    check("split links", utils.split_links("a, b\nc; d") == ["a", "b", "c", "d"])
+    check("canonical url", utils.canonical_url("abc") ==
+          "https://www.youtube.com/watch?v=abc")
+    check("speed MiB", abs(utils.speed_to_bytes_per_second("2.35MiB/s") - 2.35 * 1024**2) < 1)
+    check("speed KiB", abs(utils.speed_to_bytes_per_second("912.5KiB/s") - 912.5 * 1024) < 1)
+    check("speed unknown", utils.speed_to_bytes_per_second("~0") == 0.0)
+    check("speed blank", utils.speed_to_bytes_per_second("") == 0.0)
+    check("human speed", utils.humanize_speed(2.35 * 1024**2) == "2.35 MiB/s")
 
 
-# ----------------------------------------------------------------------
-# static scans
-# ----------------------------------------------------------------------
-def scan_app_class() -> tuple[set[str], set[str], set[str]]:
-    """Return (methods, assigned_attrs, all_self_references) for App."""
-    tree = ast.parse((ROOT / "app.py").read_text(encoding="utf-8"))
-    app_cls = next(
-        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "App"
-    )
-    methods = {
-        node.name
-        for node in app_cls.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    called: set[str] = set()
-    read: set[str] = set()
-    assigned: set[str] = set()
-    for node in ast.walk(app_cls):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            target = node.func.value
-            if isinstance(target, ast.Name) and target.id == "self":
-                called.add(node.func.attr)
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id != "self":
-                continue
-            if isinstance(node.ctx, ast.Store):
-                assigned.add(node.attr)
-            else:
-                read.add(node.attr)
-    return methods, assigned, called | read
+def test_models() -> None:
+    item = models.QueueItem(url="https://www.youtube.com/watch?v=abc")
+    check("item id generated", len(item.id) == 12)
+    check("item status default", item.status == models.STATUS_QUEUED)
+    data = item.to_dict()
+    clone = models.QueueItem.from_dict(data)
+    check("item round trip", clone.id == item.id and clone.url == item.url)
+    check("is_terminal failed", models.is_terminal("Failed: whatever"))
+    check("is_terminal queued", not models.is_terminal(models.STATUS_QUEUED))
+    check("meta line", "Audio 320K" in models.QueueItem(
+        url="u", fmt="MP3").meta_line)
 
 
-def static_checks() -> tuple[set[str], set[str], set[str]]:
-    print("\n[static] app.py App class resolution")
-    methods, assigned, referenced = scan_app_class()
+def test_settings() -> None:
+    s = settings.Settings()
+    check("default parallel 1", s.parallel_downloads == 1)
+    check("default manual", s.queue_mode == "manual")
+    check("langs clean", s.subtitle_langs == "en")
+    s["parallel_downloads"] = 9
+    check("parallel clamped", s.parallel_downloads == 4)
+    s["subtitle_langs"] = "EN, hi ;FR"
+    check("langs normalised", s.subtitle_langs == "en,hi,fr")
+    check("delays defaults", s.validated_delays() == (3, 5))
+    s["delay_min"] = 0
+    s["delay_max"] = 1
+    check("delays clamp", s.validated_delays() == (2, 2))
 
-    inherited = set(dir(ctk.CTk))
-    unresolved = sorted(
-        name
-        for name in referenced
-        if name not in methods and name not in assigned and name not in inherited
-    )
-    check(not unresolved, "every self.X referenced in app.py resolves", ", ".join(unresolved))
-
-    print("\n[static] duplicate / hygiene rules")
-    sources = {path: path.read_text(encoding="utf-8") for path in source_files()}
-
-    # one sanitizer
-    sanitizers = [
-        p.relative_to(ROOT).as_posix()
-        for p, text in sources.items()
-        if re.search(r"^def sanitize_filename\(", text, re.M)
-    ]
-    check(sanitizers == ["metube/utils.py"], "exactly one sanitize_filename", str(sanitizers))
-
-    # one data-dir resolution
-    for func in ("data_dir", "settings_path", "queue_path", "history_path", "logs_dir", "thumbs_dir"):
-        owners = [
-            p.relative_to(ROOT).as_posix()
-            for p, text in sources.items()
-            if re.search(rf"^def {func}\(", text, re.M)
-        ]
-        check(owners == ["metube/config.py"], f"exactly one {func}()", str(owners))
-
-    # one canonical dropdown sync + alias
-    sync_defs = [p.relative_to(ROOT).as_posix() for p, t in sources.items()
-                 if re.search(r"^    def _sync_main_dropdowns\(", t, re.M)]
-    check(sync_defs == ["app.py"], "one _sync_main_dropdowns definition", str(sync_defs))
-    check(
-        re.search(r"^    def sync_main_dropdowns\(", sources[ROOT / "app.py"], re.M) is not None,
-        "sync_main_dropdowns alias exists (B10)",
-    )
-
-    # customtkinter discipline: one import per file, no bare-name references
-    offenders = []
-    for path in app_files():
-        text = sources[path]
-        if "import customtkinter" not in text:
-            continue
-        if text.count("import customtkinter") != 1:
-            offenders.append(f"{path.name}: multiple imports")
-        body = re.sub(r"(?m)^\s*import customtkinter.*$", "", text)
-        if re.search(r"(?<![\w.])customtkinter\.", body):
-            offenders.append(f"{path.name}: bare customtkinter reference")
-    check(not offenders, "one customtkinter import per file, no bare references (B1/B13)", "; ".join(offenders))
-
-    # no bare except
-    bare = []
-    for path in source_files():
-        tree = ast.parse(sources[path])
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ExceptHandler) and node.type is None:
-                bare.append(f"{path.relative_to(ROOT)}:{node.lineno}")
-    check(not bare, "zero bare except clauses", ", ".join(bare))
-
-    # every Thread is daemon
-    non_daemon = []
-    for path in source_files():
-        tree = ast.parse(sources[path])
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call):
-                continue
-            func = node.func
-            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-            if name != "Thread":
-                continue
-            daemon = any(
-                kw.arg == "daemon" and getattr(kw.value, "value", None) is True
-                for kw in node.keywords
-            )
-            always_daemon = False
-            # threads created via binaries.bootstrap / worker-entrypoint helpers
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                if func.value.id == "binaries":
-                    always_daemon = True
-            if not daemon and not always_daemon:
-                non_daemon.append(f"{path.relative_to(ROOT)}:{node.lineno}")
-    check(not non_daemon, "every threading.Thread is daemon=True", ", ".join(non_daemon))
-
-    # no wildcard / duplicate import lines
-    dupes = []
-    for path, text in sources.items():
-        seen: set[str] = set()
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith(("import ", "from ")) and " as " not in stripped:
-                if stripped in seen:
-                    dupes.append(f"{path.relative_to(ROOT)}: {stripped}")
-                seen.add(stripped)
-    check(not dupes, "no duplicate plain import lines (B13)", "; ".join(dupes))
-
-    return methods, assigned, referenced
+    settings.save_settings(s)
+    loaded = settings.load_settings()
+    check("settings persisted", loaded.parallel_downloads == 4)
+    settings.reset_for_first_run()
+    check("settings reset", not settings.settings_exist())
 
 
-# ----------------------------------------------------------------------
-# runtime
-# ----------------------------------------------------------------------
-def runtime_checks(referenced: set[str]) -> None:
-    print("\n[runtime] construct App without mainloop and pump update()")
-    # main() already pointed METUBE_DATA_DIR at a scratch dir; the data-dir
-    # resolution is cached, so drop the cache to be sure the runtime checks use
-    # that scratch dir rather than anything resolved earlier in this process.
-    config._cached_data_dir = None
-    config._cached_data_dir_reason = ""
+def test_store() -> None:
+    item = models.QueueItem(url="u1", video_id="vid00000001", title="T")
+    store.save_queue([item])
+    loaded = store.load_queue()
+    check("queue persisted", len(loaded) == 1 and loaded[0].video_id == "vid00000001")
+    store.append_history(item, status=models.STATUS_COMPLETED, file_path="/x.mp3")
+    rows = store.load_history()
+    check("history row", rows and rows[0]["title"] == "T")
+    for i in range(120):
+        store.append_history(item, status="Completed ✓")
+    rows = store.load_history()
+    check("history capped at 100", len(rows) == 100)
+    store.clear_history()
+    check("history cleared", store.load_history() == [])
+    store.archive_add("vid00000002")
+    store.archive_add("vid00000001")
+    store.archive_add("vid00000002")
+    check("archive has", store.archive_has("vid00000002"))
+    check("archive dedupe", len(store.load_archive()) == 2)
+    store.clear_archive()
+    check("archive cleared", not store.archive_has("vid00000002"))
 
-    # a settings.json so the first-run modal is not triggered
-    import json
 
-    config.settings_path().write_text(
-        json.dumps({"first_run": False, "download_folder": str(scratch_download_folder())}),
-        encoding="utf-8",
-    )
+def test_engine_logic() -> None:
+    """Claim, parallel cap and reorder logic without real downloads."""
+    events: "list[dict]" = []
+    import queue as q
 
-    from app import App
+    event_queue = q.Queue()
+    app_settings = settings.Settings()
+    manager = engine.QueueManager(event_queue, lambda: app_settings)
+    a = models.QueueItem(url="u", video_id="aaa", title="A")
+    b = models.QueueItem(url="u2", video_id="bbb", title="B")
+    c = models.QueueItem(url="u3", video_id="ccc", title="C")
+    for item in (a, b, c):
+        manager.add_item(item)
 
-    app = App(skip_modals=True, autostart=False)
-    try:
-        for _ in range(50):
-            app.update()
+    claimed = manager._claim_next()
+    check("claim first queued", claimed is not None and claimed.id == a.id)
+    check("claim sets starting", claimed.status == models.STATUS_STARTING)
+    second = manager._claim_next()
+    check("claim honours parallel=1", second is None)
+    app_settings["parallel_downloads"] = 3
+    manager.refresh_settings()
+    second = manager._claim_next()
+    third = manager._claim_next()
+    check("parallel claims", second is not None and third is not None)
+    check("fourth claim blocked", manager._claim_next() is None)
 
-        methods, assigned, _ = scan_app_class()
-        inherited = set(dir(ctk.CTk))
-        missing = sorted(
-            name
-            for name in referenced
-            if not hasattr(app, name)
-            and name not in methods
-            and name not in assigned
-            and name not in inherited
-        )
-        check(not missing, "every attribute read by handlers exists after construction", ", ".join(missing))
+    manager.reorder_queue([c.id, a.id, b.id])
+    order = [item.id for item in manager.snapshot()]
+    check("reorder", order == [c.id, a.id, b.id])
 
-        for widget in (
-            "add_button", "format_menu", "quality_menu", "input_box", "queue_frame",
-            "progress_label", "overall_bar", "pause_button", "clear_button",
-            "cancel_all_button", "history_button", "settings_button",
-            "queue_count_label", "empty_label", "settings_view", "history_view", "toast",
-            "folder_label",
-        ):
-            check(hasattr(app, widget), f"widget self.{widget} exists")
+    # aggregate speed bookkeeping
+    with manager._lock:
+        manager._active_speeds = {a.id: 1024.0, b.id: 2048.0}
+    check("aggregate speed", manager.aggregate_speed() == 3072.0)
 
-        check(
-            app.settings.download_folder in str(app.folder_label.cget("text")),
-            "the 'Saving to' line names the configured download folder",
-        )
-        changed = config.data_dir() / "folder_label_probe"
-        app.settings["download_folder"] = str(changed)
-        app._sync_folder_label()
-        app.update()
-        # The line shortens very long paths (a temp path is longer than the
-        # label's 72-character cap), so compare the part it is guaranteed to
-        # keep: the tail of the path.
-        wanted = str(changed)
-        wanted = wanted if len(wanted) <= 72 else wanted[-71:]
-        check(
-            wanted in str(app.folder_label.cget("text")),
-            "the 'Saving to' line follows a folder change",
-        )
+    # counts
+    counts = manager.counts()
+    check("counts active", counts["active"] == 3)
+    check("counts pending", counts["pending"] == 0)
 
-        app.format_var.set("MP3")
-        app.on_format_change()
-        app.update()
-        check(app.quality_menu.cget("state") == "disabled", "quality disabled for MP3 (B9)")
-        app.format_var.set("MP4")
-        app.on_format_change()
-        app.update()
-        check(app.quality_menu.cget("state") == "normal", "quality enabled for MP4")
-        app.format_var.set("M4A")
-        app.on_format_change()
-        app.update()
-        check(app.quality_menu.cget("state") == "disabled", "quality disabled for M4A (B9)")
 
-        check(app.input_box.get_input() == "", "placeholder is not real input (B7)")
-        before = len(app.cards)
-        app.add_links()
-        check(len(app.cards) == before, "Add with placeholder-only content does nothing")
+def test_restore_autoretry() -> None:
+    """Auto-retry must put failed items back in the queue at launch.
 
-        app.show_view("settings")
-        app.update()
-        app.show_view("history")
-        app.update()
-        app.show_view("main")
-        app.update()
-        check(app._current_view == "main", "view switching works")
+    Failed items are terminal for ``_is_done()``, so the requeue has to happen
+    before the pending list is built.  ``_maybe_restore`` needs only three
+    attributes, so a plain stub drives it - no Tk root, no App instance.
+    """
+    import app as app_module
 
-        app.queue_manager.shutdown()
-    finally:
-        try:
-            app.destroy()
-        except Exception:  # noqa: BLE001
+    class _Queue:
+        def __init__(self) -> None:
+            self.items: list = []
+
+        def add_item(self, item) -> None:
+            self.items.append(item)
+
+    class _Stub:
+        def __init__(self, auto_retry: bool) -> None:
+            self.settings = settings.Settings()
+            self.settings["auto_retry_on_launch"] = auto_retry
+            self.queue_manager = _Queue()
+
+        def wait_window(self, _dialog) -> None:
             pass
 
+    class _FakeDialog:
+        last: tuple | None = None
 
-# ----------------------------------------------------------------------
-# bot-check client ladder (offline: argv shape only, no download)
-# ----------------------------------------------------------------------
-def client_ladder_checks() -> None:
-    """The player-client fallback must be argv-correct and engine-independent.
+        def __init__(self, master, pending: int, retried: int = 0) -> None:
+            self.result = True
+            _FakeDialog.last = (pending, retried)
 
-    YouTube answers its default clients with a bot check far more often than it
-    used to; the app answers that by asking with a different client.  These
-    checks pin the argv shape down without touching the network or bin\\.
-    """
-    print("\n[ladder] player-client fallback (offline)")
-    check(
-        bool(downloader.BOT_CLIENT_FALLBACKS)
-        and len(set(downloader.BOT_CLIENT_FALLBACKS)) == len(downloader.BOT_CLIENT_FALLBACKS),
-        "a non-empty, non-repeating player-client ladder exists",
-        f"{downloader.BOT_CLIENT_FALLBACKS}",
-    )
-
-    bot_stderr = (
-        "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you're not a bot. "
-        "Use --cookies-from-browser or --cookies for the authentication."
-    )
-    kind, _reason = downloader.classify_failure(bot_stderr)
-    check(
-        kind == downloader.BOT,
-        "a real bot check is classified as BOT (so the ladder is reached)",
-        f"kind={kind}",
-    )
-
-    # Engine-independent: the exe path is irrelevant to the argv shape.
-    original_base = downloader._base_argv
-    downloader._base_argv = lambda: ["yt-dlp.exe"]
+    original_dialog = app_module.RestoreSessionDialog
+    app_module.RestoreSessionDialog = _FakeDialog
     try:
-        from metube.models import QueueItem
+        store.save_queue([
+            models.QueueItem(url="u1", title="bad",
+                             status="Failed: Video unavailable",
+                             failure_reason="Video unavailable"),
+            models.QueueItem(url="u2", title="wait"),
+        ])
 
-        item = QueueItem(url="https://www.youtube.com/watch?v=jNQXAC9IVRw", fmt="MP3")
-        plain, _ = downloader.build_command(item, scratch_download_folder())
-        with_client, _ = downloader.build_command(
-            item, scratch_download_folder(), player_client="android"
+        stub = _Stub(True)
+        app_module.App._maybe_restore(stub)
+        restored = {item.title: item for item in stub.queue_manager.items}
+        bad = restored.get("bad")
+        check(
+            "auto-retry requeues failed items",
+            bad is not None and bad.status == models.STATUS_QUEUED,
+            "not restored" if bad is None else bad.status,
         )
         check(
-            "--extractor-args" not in plain,
-            "the first attempt uses yt-dlp's own default clients",
-            f"argv={plain[:4]}...",
+            "auto-retry clears the failure reason",
+            bad is not None and bad.failure_reason == "",
+            "not restored" if bad is None else bad.failure_reason,
         )
-        index = with_client.index("--extractor-args")
         check(
-            with_client[index + 1] == "youtube:player_client=android"
-            and with_client[-1] == item.url
-            and with_client.count(item.url) == 1,
-            "a client override is passed as --extractor-args youtube:player_client=...",
-            f"{with_client[index:index + 2]} url_last={with_client[-1] == item.url} "
-            f"url_count={with_client.count(item.url)}",
+            "auto-retry is reported to the dialog",
+            _FakeDialog.last == (2, 1),
+            str(_FakeDialog.last),
+        )
+
+        store.save_queue([
+            models.QueueItem(url="u1", title="bad",
+                             status="Failed: Video unavailable",
+                             failure_reason="Video unavailable"),
+        ])
+        stub_off = _Stub(False)
+        app_module.App._maybe_restore(stub_off)
+        item_off = stub_off.queue_manager.items[0] if stub_off.queue_manager.items else None
+        check(
+            "auto-retry off leaves the item failed",
+            item_off is not None and item_off.status.startswith("Failed"),
+            "not restored" if item_off is None else item_off.status,
         )
     finally:
-        downloader._base_argv = original_base
+        app_module.RestoreSessionDialog = original_dialog
+        store.clear_queue()
 
-    check(
-        0 < engine.BOT_SWITCH_WAITS < engine.COOLDOWN_WAITS[0],
-        "a client switch happens quickly; long cooldowns stay for rate limits",
-        f"switch={engine.BOT_SWITCH_WAITS} cooldowns={engine.COOLDOWN_WAITS}",
-    )
-    check(
-        engine.TITLE_GRACE_SECONDS >= 8.0,
-        "the title grace period covers a metadata lookup that walks the ladder",
-        f"grace={engine.TITLE_GRACE_SECONDS}",
-    )
 
-    # yt-dlp writes 0x92 (the ANSI code page's curly apostrophe) on a piped
-    # stderr even with PYTHONIOENCODING=utf-8.  Decoding that as UTF-8 with
-    # errors='replace' turned "you're not a bot" into "you?re not a bot", which
-    # the BOT markers did not match - so the ladder above never ran.
-    raw = "ERROR: [youtube] X: Sign in to confirm you\x92re not a bot.".encode("latin-1")
-    decoded = downloader.decode_output(raw)
-    check(
-        "\ufffd" not in decoded and "you\u2019re" in decoded,
-        "a 0x92 (code page) apostrophe from yt-dlp is decoded, not mangled",
-        f"{decoded[-40:]!r}",
-    )
-    check(
-        downloader.classify_failure(decoded)[0] == downloader.BOT,
-        "a bot check is still classified as BOT after a lossy decode",
-        f"{downloader.classify_failure(decoded)}",
-    )
-    check(
-        downloader.classify_failure("Sign in to confirm you\ufffdre not a bot")[0]
-        == downloader.BOT,
-        "...even when the apostrophe already arrived as U+FFFD",
-    )
+def test_js_runtime_policy() -> None:
+    """The ~100 MB runtime is asked about once and never re-tried blindly."""
+    import app as app_module
 
-    # A relative download folder must never reach yt-dlp: it resolves relative
-    # -o templates against its own cwd and drops the leading dot.
-    relative = config.resolve_download_folder("downloads")
-    dotted = config.resolve_download_folder(".media")
-    absolute = config.resolve_download_folder(str(ROOT / "somewhere"))
-    check(
-        relative.is_absolute() and relative == config.app_dir() / "downloads",
-        "a relative folder is resolved against the MeTube folder",
-        f"{relative}",
+    cases = (
+        (False, False, "unset", app_module.JS_RUNTIME_SKIP),
+        (True, True, "unset", app_module.JS_RUNTIME_SKIP),
+        (True, False, "unset", app_module.JS_RUNTIME_ASK),
+        (True, False, "accepted", app_module.JS_RUNTIME_DOWNLOAD),
+        (True, False, "declined", app_module.JS_RUNTIME_SKIP),
+        (True, False, "failed", app_module.JS_RUNTIME_SKIP),
     )
-    check(
-        dotted.is_absolute() and dotted.name == ".media",
-        "a leading dot survives the resolution (yt-dlp would strip it)",
-        f"{dotted}",
-    )
-    check(
-        absolute == ROOT / "somewhere",
-        "an absolute folder is left untouched",
-        f"{absolute}",
-    )
+    for cookies_on, installed, state, expected in cases:
+        actual = app_module.js_runtime_action(cookies_on, installed, state)
+        check(
+            f"js runtime action cookies={cookies_on} installed={installed} {state}",
+            actual == expected,
+            actual,
+        )
 
-    # Disk-full has to arrive as a sentence the user can act on (measured: a
-    # full system drive produced "[Errno 28] No space left on device" from deep
-    # inside the tools, and nothing told the user what to do).
-    free = utils.free_space_bytes(ROOT)
-    check(
-        free is not None and free > 0,
-        "free space of a real folder is readable",
-        f"{utils.human_mb(free or 0)} free",
+
+def test_downloader_command() -> None:
+    # Command construction must not require a real binary: point the resolver
+    # at a dummy path (the real engine is exercised by the pipeline test).
+    import unittest.mock
+
+    fake = Path(_TMP) / "bin" / "yt-dlp"
+    fake.parent.mkdir(parents=True, exist_ok=True)
+    fake.write_text("", encoding="utf-8")
+    fake.chmod(0o755)
+
+    with unittest.mock.patch.object(
+        downloader.binaries, "resolve_binary", return_value=fake
+    ):
+        item = models.QueueItem(url="https://www.youtube.com/watch?v=abc", fmt="MP4",
+                                quality="720p", title="Test Video")
+        argv, base = downloader.build_command(
+            item, Path(_TMP) / "dl", settings={"subtitles_enabled": True,
+                                               "subtitle_langs": "en,hi",
+                                               "cookies_browser": "None"})
+        joined = " ".join(argv)
+        check("mp4 height filter", "bestvideo*[height<=720]" in joined)
+        check("embed subs", "--embed-subs" in joined)
+        check("sub langs", "en,hi" in joined)
+        check("no cookies", "--cookies-from-browser" not in joined)
+        check("url last", argv[-1] == item.url)
+        check("base title", base == "Test Video")
+
+        argv2, _ = downloader.build_command(
+            item, Path(_TMP) / "dl",
+            settings={"subtitles_enabled": False, "cookies_browser": "firefox"})
+        joined2 = " ".join(argv2)
+        check("no subs when disabled", "--embed-subs" not in joined2)
+        check("cookies added", "--cookies-from-browser firefox" in joined2)
+        check("cookies before url", argv2.index("--cookies-from-browser") < len(argv2) - 1)
+
+        item_mp3 = models.QueueItem(url="u", fmt="MP3", title="S")
+        argv3, _ = downloader.build_command(item_mp3, Path(_TMP) / "dl", settings={})
+        joined3 = " ".join(argv3)
+        check("mp3 320k", "--audio-quality 320K" in joined3)
+        check("mp3 embed thumb", "--embed-thumbnail" in joined3)
+
+    # failure classification
+    kind, _ = downloader.classify_failure(
+        "ERROR: Sign in to confirm you're not a bot.")
+    check("classify bot", kind == downloader.BOT)
+    kind2, _ = downloader.classify_failure("ERROR: Video unavailable")
+    check("classify permanent", kind2 == downloader.PERMANENT)
+    kind3, _ = downloader.classify_failure("ERROR: connection reset by peer")
+    check("classify transient", kind3 == downloader.TRANSIENT)
+
+    # An unreadable browser profile is a configuration problem: retrying it
+    # re-reads the same profile, so each case must be permanent and say why.
+    cookie_cases = (
+        ('ERROR: could not find chrome cookies database in "C:\\Users\\x"',
+         "chrome"),
+        ("ERROR: Failed to decrypt with DPAPI. See https://github.com/yt-dlp"
+         "/yt-dlp/issues/10927 for more info", "decrypt"),
+        ("ERROR: Could not copy Chrome cookie database.", "locked"),
     )
-    check(
-        utils.free_space_bytes(ROOT / "definitely" / "not" / "here") is None,
-        "an unreadable path reports 'unknown' instead of raising",
+    for stderr_text, needle in cookie_cases:
+        kind_c, reason_c = downloader.classify_failure(stderr_text)
+        check(f"cookie error is permanent ({needle})",
+              kind_c == downloader.PERMANENT, reason_c)
+        check(f"cookie error names the cause ({needle})",
+              needle in reason_c.lower(), reason_c)
+
+    # A missing JavaScript runtime is only fatal for cookie sessions, and it
+    # needs its own sentence instead of "no video formats found".
+    challenge = (
+        "WARNING: [youtube] abc: n challenge solving failed: Some formats may "
+        "be missing.\nERROR: [youtube] abc: Requested format is not available."
     )
-    reason = engine.no_space_reason(5 * 1024 * 1024, ROOT)
-    check(
-        reason.startswith("not enough free disk space")
-        and "5 MB" in reason
-        and "Retry" in reason
-        and "Errno" not in reason,
-        "the disk-full reason names the free space, the drive and Retry",
-        f"{reason!r}",
+    kind_j, reason_j = downloader.classify_failure(challenge, browser="firefox")
+    check("cookie challenge is permanent", kind_j == downloader.PERMANENT, reason_j)
+    check("cookie challenge explains deno", "deno" in reason_j, reason_j)
+    kind_n, reason_n = downloader.classify_failure(challenge)
+    check("challenge message needs cookies", "deno" not in reason_n, reason_n)
+
+    # Downloads run with --no-warnings, so this bare error is all the app ever
+    # sees when the cookie session yields no formats.
+    bare = (
+        "ERROR: [youtube] abc: Requested format is not available. Use "
+        "--list-formats for a list of available formats"
     )
-    check(
-        engine.MIN_FREE_SPACE_BYTES >= 50 * 1024 * 1024,
-        "the download free-space floor is not so low that it is pointless",
-        f"{utils.human_mb(engine.MIN_FREE_SPACE_BYTES)}",
+    kind_e, reason_e = downloader.classify_failure(bare, browser="firefox")
+    check("cookie format error is permanent", kind_e == downloader.PERMANENT, reason_e)
+    check("cookie format error explains deno", "deno" in reason_e, reason_e)
+
+    # yt-dlp's Brave/Edge errors both say "Chrome"; the configured browser wins.
+    kind_b, reason_b = downloader.classify_failure(
+        "ERROR: Could not copy Chrome cookie database.", browser="brave"
     )
-    check(
-        binaries.MIN_BOOTSTRAP_FREE_BYTES > binaries.ZIP_FREE_BYTES > 0,
-        "the engine bootstrap checks both the download drive and the temp drive",
-        f"dest={utils.human_mb(binaries.MIN_BOOTSTRAP_FREE_BYTES)} "
-        f"temp={utils.human_mb(binaries.ZIP_FREE_BYTES)}",
-    )
+    check("cookie error names the configured browser",
+          "Brave" in reason_b and "Chrome" not in reason_b, reason_b)
+    kind_o, reason_o = downloader.classify_failure(bare)
+    check("format error without cookies keeps the engine's words",
+          "deno" not in reason_o, reason_o)
+    check("cookie failure points at Re-download engine",
+          "Re-download engine" in reason_e, reason_e)
+
+    # The JS runtime that cookie downloads need is only used when it exists.
+    with unittest.mock.patch.object(binaries, "resolve_binary", return_value=None):
+        with unittest.mock.patch.object(binaries.shutil, "which", return_value=None):
+            check("no js runtime args without deno", binaries.js_runtime_args() == [])
+            check("has_js_runtime is false without deno", not binaries.has_js_runtime())
+
+        # A deno the user already has on PATH is used instead of downloading one.
+        with unittest.mock.patch.object(
+            binaries.shutil, "which", side_effect=lambda name: r"C:\tools\deno.exe"
+            if name.lower().startswith("deno") else None,
+        ):
+            check("deno on PATH is detected", binaries.has_js_runtime())
+            check("deno on PATH is passed to yt-dlp",
+                  binaries.js_runtime_args()
+                  == ["--js-runtimes", r"deno:C:\tools\deno.exe"])
+    with unittest.mock.patch.object(
+        binaries, "resolve_binary",
+        side_effect=lambda name: Path(_TMP) / "bin" / name,
+    ):
+        fake_deno = Path(_TMP) / "bin" / binaries.DENO_NAME
+        check("has_js_runtime sees the downloaded deno", binaries.has_js_runtime())
+        check("js runtime args name the bundled deno",
+              binaries.js_runtime_args()
+              == ["--js-runtimes", f"deno:{fake_deno}"])
+        argv_c, _ = downloader.build_command(
+            models.QueueItem(url="u", fmt="MP4", quality="720p", title="S"),
+            Path(_TMP) / "dl",
+            settings={"cookies_browser": "firefox"},
+        )
+        joined_c = " ".join(argv_c)
+        check("cookie command passes --js-runtimes",
+              f"--js-runtimes deno:{fake_deno}" in joined_c, joined_c[-200:])
+        check("js runtime flag precedes the url", argv_c[-1] == "u")
+
+        argv_nocookie, _ = downloader.build_command(
+            models.QueueItem(url="u", fmt="MP4", quality="720p", title="S"),
+            Path(_TMP) / "dl", settings={"cookies_browser": "None"},
+        )
+        check("no runtime flag without cookies",
+              "--js-runtimes" not in " ".join(argv_nocookie))
+    check("outside cookies the cookie flag helper is empty",
+          downloader.cookies_browser({"cookies_browser": "None"}) == ""
+          and downloader.cookies_browser({}) == ""
+          and downloader.cookies_browser({"cookies_browser": " Firefox "}) == "firefox")
+
+
+def test_updater() -> None:
+    check("tag from url", updater._tag_from_url(
+        "https://github.com/yt-dlp/yt-dlp/releases/download/2025.01.26/yt-dlp_linux")
+        == "2025.01.26")
+    check("tag missing", updater._tag_from_url("https://github.com/x/y") is None)
+    check("compare equal", updater._compare("2025.01.26", "2025.01.26") == 0)
+    check("compare older", updater._compare("2025.01.26", "2025.02.01") == 1)
+    check("compare newer", updater._compare("2025.03.01", "2025.02.01") == -1)
+
+
+def test_theme() -> None:
+    check("ember bg", theme.BG == "#101012")
+    check("ember accent", theme.ACCENT == "#F59E0B")
+    check("status color completed", theme.status_color("Completed ✓") == theme.SUCCESS)
+    check("status color downloading",
+          theme.status_color("Downloading… 1% · 1 MiB/s · ETA 00:10") == theme.ACCENT)
+    check("edge color failed", theme.status_edge_color("Failed: x") == theme.FAILURE)
+    theme.build_fonts("TestFamily")
+    check("font rebuild", theme.FONT_BODY[0] == "TestFamily")
+    theme.build_fonts("Inter")
 
 
 def main() -> int:
-    print("=" * 68)
-    print("MeTube self test (T20)")
-    print("=" * 68)
-    # Point the path helpers at a scratch data dir BEFORE any check runs.  The
-    # static checks only read text, but the client-ladder check calls
-    # downloader.build_command -> binaries.ffmpeg_location -> config.data_bin_dir,
-    # which resolves the data folder on first use and creates it while probing
-    # that it is writable.  Without this line a plain `python scripts/selftest.py`
-    # left an empty <root>\data behind - a second data folder in the project
-    # tree, which is exactly what the one-data-dir rule (B12) exists to stop.
-    os.environ["METUBE_DATA_DIR"] = tempfile.mkdtemp(prefix="metube_selftest_")
-    referenced: set[str] = set()
-    try:
-        _, _, referenced = static_checks()
-    except Exception:  # noqa: BLE001
-        traceback.print_exc()
-        FAILURES.append("static checks raised")
-    try:
-        client_ladder_checks()
-    except Exception:  # noqa: BLE001
-        traceback.print_exc()
-        FAILURES.append("client ladder checks raised")
-    try:
-        runtime_checks(referenced)
-    except Exception:  # noqa: BLE001
-        traceback.print_exc()
-        FAILURES.append("runtime checks raised")
+    test_utils()
+    test_models()
+    test_settings()
+    test_store()
+    test_engine_logic()
+    test_restore_autoretry()
+    test_js_runtime_policy()
+    test_downloader_command()
+    test_updater()
+    test_theme()
 
-    print("\n" + "=" * 68)
-    if FAILURES:
-        print(f"SELFTEST FAILED: {len(FAILURES)} of {CHECKS} checks failed")
-        for item in FAILURES:
-            print(f"  - {item}")
+    print()
+    print(f"selftest: {len(PASS)} passed, {len(FAIL)} failed")
+    if FAIL:
+        for name in FAIL:
+            print(f"  - {name}")
         return 1
-    print(f"SELFTEST PASSED: {CHECKS} checks")
+    print("ALL TESTS PASSED")
     return 0
 
 

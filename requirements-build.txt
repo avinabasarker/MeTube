@@ -1,0 +1,3 @@
+# MeTube 2.0 - build (PyInstaller) dependencies
+-r requirements-core.txt
+pyinstaller>=6.6.0
