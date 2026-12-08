@@ -22,8 +22,9 @@ MIN_INTERVAL = 0.4  # throttle between yt-dlp metadata invocations
 
 
 class MetadataFetcher:
-    def __init__(self, events: "queue.Queue[dict[str, Any]]") -> None:
+    def __init__(self, events: "queue.Queue[dict[str, Any]]", settings_provider=None) -> None:
         self.events = events
+        self._settings_provider = settings_provider
         self._jobs: "queue.Queue[tuple[str, str]]" = queue.Queue()
         self._gate = threading.Semaphore(MAX_CONCURRENT)
         self._pace_lock = threading.Lock()
@@ -70,8 +71,9 @@ class MetadataFetcher:
     def _fetch(self, item_id: str, url: str) -> None:
         self._pace()
         fields: dict[str, Any] = {"id": item_id}
+        settings = self._settings_provider().as_dict() if self._settings_provider else None
         try:
-            data = downloader.probe_metadata(url)
+            data = downloader.probe_metadata(url, settings=settings)
         except Exception as exc:  # noqa: BLE001 - previews are best effort
             log.info("metadata lookup failed for %s: %s", url, exc)
             return

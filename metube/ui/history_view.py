@@ -1,73 +1,57 @@
-"""History panel: date, title, format, status, reveal-in-folder."""
+"""History panel (Ember design): thumbnail, title, status edge, reveal."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from tkinter import messagebox
 
 import customtkinter as ctk
 
+from .. import theme
 from .. import store
 from ..theme import (
     ACCENT,
-    ACCENT_HOVER,
-    BG,
     BORDER,
     CARD,
     FONT_BODY,
-    FONT_BUTTON,
-    FONT_HEADING,
     FONT_SMALL,
-    FONT_TITLE,
-    FAILURE,
+    FONT_TINY,
     MUTED,
     SUCCESS,
+    FAILURE,
     TEXT,
 )
 from ..utils import open_in_explorer
+from .widgets import EmptyState, ghost_button
+
+log = logging.getLogger("metube.ui.history")
 
 
 class HistoryView(ctk.CTkFrame):
     def __init__(self, master, app) -> None:
-        super().__init__(master, fg_color=BG)
+        super().__init__(master, fg_color=theme.BG)
         self.app = app
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
+        self._thumbs: dict[str, object] = {}
+        self._build()
 
+    def _build(self) -> None:
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 8))
-        ctk.CTkButton(
-            header,
-            text="← Back",
-            width=90,
-            height=30,
-            font=FONT_BUTTON,
-            fg_color="transparent",
-            border_width=1,
-            border_color=BORDER,
-            hover_color="#33333C",
-            text_color=TEXT,
-            command=lambda: self.app.show_view("main"),
+        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(18, 8))
+        ctk.CTkLabel(
+            header, text="History", font=(theme.FONT_FAMILY, 20, "bold"), text_color=TEXT
         ).pack(side="left")
         ctk.CTkLabel(
-            header, text="History", font=FONT_TITLE, text_color=TEXT
-        ).pack(side="left", padx=16)
-        ctk.CTkButton(
-            header,
-            text="Clear History",
-            width=130,
-            height=30,
-            font=FONT_BUTTON,
-            fg_color="transparent",
-            border_width=1,
-            border_color=FAILURE,
-            hover_color="#3A2A2C",
-            text_color="#F08A80",
-            command=self._clear,
+            header, text="last 100 downloads", font=FONT_SMALL, text_color=MUTED
+        ).pack(side="left", padx=(12, 0), pady=(6, 0))
+        ghost_button(
+            header, "Clear History", self._clear, width=130, height=32, danger=True
         ).pack(side="right")
 
-        self._list = ctk.CTkScrollableFrame(self, fg_color=BG)
-        self._list.grid(row=1, column=0, sticky="nsew", padx=14, pady=(0, 14))
+        self._list = ctk.CTkScrollableFrame(self, fg_color=theme.BG)
+        self._list.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 16))
         self._list.grid_columnconfigure(0, weight=1)
 
     # ------------------------------------------------------------------
@@ -76,84 +60,90 @@ class HistoryView(ctk.CTkFrame):
             child.destroy()
         rows = list(reversed(store.load_history()))
         if not rows:
-            ctk.CTkLabel(
-                self._list,
-                text="No downloads yet.",
-                font=FONT_BODY,
-                text_color=MUTED,
-            ).grid(row=0, column=0, pady=30)
+            empty = EmptyState(
+                self._list, "No downloads yet",
+                "Completed and failed downloads appear here",
+                icon="clock",
+            )
+            empty.grid(row=0, column=0, pady=60)
             return
         for index, row in enumerate(rows):
             self._make_row(index, row)
 
     def _make_row(self, index: int, row: dict) -> None:
         card = ctk.CTkFrame(
-            self._list,
-            fg_color=CARD,
-            corner_radius=8,
-            border_width=1,
-            border_color=BORDER,
+            self._list, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER
         )
-        card.grid(row=index, column=0, sticky="ew", pady=4, padx=2)
+        card.grid(row=index, column=0, sticky="ew", pady=4, padx=4)
         card.grid_columnconfigure(2, weight=1)
 
-        ctk.CTkLabel(
-            card,
-            text=row.get("timestamp", ""),
-            font=FONT_SMALL,
-            text_color=MUTED,
-            width=140,
-            anchor="w",
-        ).grid(row=0, column=0, rowspan=2, padx=(12, 8), pady=10, sticky="w")
+        status = row.get("status", "")
+        edge_color = (
+            SUCCESS if status.startswith("Completed")
+            else FAILURE if status.startswith("Failed")
+            else BORDER
+        )
+        edge = ctk.CTkFrame(card, fg_color=edge_color, width=3, height=10,
+                            corner_radius=2)
+        edge.grid(row=0, column=0, rowspan=2, sticky="nsw", padx=(2, 0), pady=10)
 
         thumb_path = row.get("thumbnail") or ""
+        thumb_widget = ctk.CTkLabel(card, text="", width=72, height=41)
+        thumb_widget.grid(row=0, column=1, rowspan=2, padx=(10, 10), pady=8, sticky="n")
         if thumb_path and Path(thumb_path).is_file():
-            image = self.app.load_history_thumb(thumb_path)
+            image = self._load_thumb(thumb_path)
             if image is not None:
-                ctk.CTkLabel(card, text="", image=image).grid(
-                    row=0, column=1, rowspan=2, padx=(0, 10), pady=8
-                )
-            else:
-                ctk.CTkLabel(card, text="", width=64).grid(row=0, column=1, rowspan=2)
-        else:
-            ctk.CTkLabel(card, text="", width=64).grid(row=0, column=1, rowspan=2)
+                thumb_widget.configure(image=image, text="")
+
+        timestamp = row.get("timestamp", "")
+        ctk.CTkLabel(
+            card, text=timestamp, font=FONT_TINY, text_color=MUTED, anchor="w"
+        ).grid(row=0, column=2, sticky="w", pady=(8, 0))
 
         title = row.get("title") or row.get("url") or "(untitled)"
         ctk.CTkLabel(
-            card,
-            text=title,
-            font=FONT_BODY,
-            text_color=TEXT,
-            anchor="w",
-            justify="left",
-            wraplength=520,
-        ).grid(row=0, column=2, sticky="w", pady=(10, 0))
+            card, text=title, font=FONT_BODY, text_color=TEXT, anchor="w",
+            justify="left", wraplength=440,
+        ).grid(row=0, column=3, sticky="w", padx=(10, 0), pady=(8, 0))
 
-        status = row.get("status", "")
-        colour = SUCCESS if status.startswith("Completed") else (
-            FAILURE if status.startswith("Failed") else MUTED
+        colour = (
+            SUCCESS if status.startswith("Completed")
+            else FAILURE if status.startswith("Failed")
+            else MUTED
         )
-        detail = f"{row.get('fmt', '')}{(' · ' + row.get('quality')) if row.get('fmt') == 'MP4' else ''} — {status}"
+        detail = (
+            f"{row.get('fmt', '')}"
+            f"{(' · ' + row.get('quality')) if row.get('fmt') == 'MP4' else ''}"
+            f" — {status}"
+        )
         if row.get("failure_reason") and not status.endswith(row["failure_reason"]):
             detail += f" ({row['failure_reason']})"
-        ctk.CTkLabel(
-            card, text=detail, font=FONT_SMALL, text_color=colour, anchor="w"
-        ).grid(row=1, column=2, sticky="w", pady=(0, 10))
+        ctk.CTkLabel(card, text=detail, font=FONT_SMALL, text_color=colour, anchor="w").grid(
+            row=1, column=2, columnspan=2, sticky="w", pady=(0, 8)
+        )
 
         file_path = row.get("file_path") or ""
-        ctk.CTkButton(
-            card,
-            text="Show in folder",
-            width=120,
-            height=26,
-            font=FONT_BUTTON,
-            fg_color=ACCENT if file_path else "transparent",
-            hover_color=ACCENT_HOVER if file_path else "#33333C",
-            border_width=0 if file_path else 1,
-            border_color=BORDER,
-            text_color="#FFFFFF" if file_path else MUTED,
-            command=lambda p=file_path: self._reveal(p),
-        ).grid(row=0, column=3, rowspan=2, padx=12)
+        reveal = ghost_button(
+            card, "Show in folder", lambda p=file_path: self._reveal(p),
+            width=130, height=30,
+        )
+        reveal.grid(row=0, column=4, rowspan=2, padx=12)
+
+    def _load_thumb(self, path: str):
+        cached = self._thumbs.get(path)
+        if cached is not None:
+            return cached
+        try:
+            from PIL import Image, ImageOps
+            from customtkinter import CTkImage
+
+            with Image.open(path) as raw:
+                image = ImageOps.fit(raw.convert("RGB"), (72, 41))
+            ctk_image = CTkImage(light_image=image, size=(72, 41))
+        except Exception:  # noqa: BLE001
+            return None
+        self._thumbs[path] = ctk_image
+        return ctk_image
 
     def _reveal(self, file_path: str) -> None:
         if not file_path or not Path(file_path).exists():

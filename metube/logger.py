@@ -5,9 +5,9 @@ from __future__ import annotations
 import datetime as _dt
 import logging
 import logging.handlers
+import os
 import sys
 import traceback
-from pathlib import Path
 
 from . import config
 
@@ -34,19 +34,19 @@ def setup_logging() -> logging.Logger:
     handler.setFormatter(logging.Formatter(_LOG_FORMAT))
     logger.addHandler(handler)
 
-    # stderr may be None in a --noconsole build; guard it.
+    # stderr may be None in a windowed build; guard it.
     if sys.stderr is not None:
         stream = logging.StreamHandler(sys.stderr)
         stream.setFormatter(logging.Formatter(_LOG_FORMAT))
         logger.addHandler(stream)
 
     _configured = True
+    import metube
+
     logger.info("=" * 70)
-    logger.info("MeTube %s starting", __import__("metube").__version__)
+    logger.info("MeTube %s starting", metube.__version__)
     logger.info("frozen=%s app_dir=%s", config.is_frozen(), config.app_dir())
-    logger.info(
-        "data_dir=%s  (%s)", config.data_dir(), config.data_dir_reason()
-    )
+    logger.info("data_dir=%s  (%s)", config.data_dir(), config.data_dir_reason())
     logger.info("settings.json=%s", config.settings_path())
     return logger
 
@@ -65,9 +65,7 @@ def log_crash(context: str, exc: BaseException | None = None) -> str:
 
     stamp = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if exc is not None:
-        body = "".join(
-            traceback.format_exception(type(exc), exc, exc.__traceback__)
-        )
+        body = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     else:
         body = "".join(traceback.format_exc())
 
@@ -85,17 +83,38 @@ def log_crash(context: str, exc: BaseException | None = None) -> str:
 
 
 def _message_box(title: str, text: str) -> None:
-    """Native error box; --noconsole apps must never die silently (B11)."""
-    try:
-        import ctypes
+    """Native error box; windowed apps must never die silently.
 
-        ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)  # MB_ICONERROR
-    except Exception:
-        if sys.stderr is not None:
-            try:
-                sys.stderr.write(f"{title}\n{text}\n")
-            except Exception:
-                pass
+    Windows uses the classic MessageBoxW; on Linux there is no toolkit-free
+    native box, so we try a Tk messagebox (when a display exists) and always
+    write to stderr.
+    """
+    delivered = False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)  # MB_ICONERROR
+            delivered = True
+        except Exception:
+            delivered = False
+    else:
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror(title, text)
+            root.destroy()
+            delivered = True
+        except Exception:
+            delivered = False
+    if not delivered and sys.stderr is not None:
+        try:
+            sys.stderr.write(f"{title}\n{text}\n")
+        except Exception:
+            pass
 
 
 def install_excepthooks() -> None:

@@ -1,118 +1,185 @@
-# MeTube
+# MeTube 2.0
 
-A small, dark-themed Windows app for downloading YouTube links as MP3, M4A or MP4 — one at a time, into the folder you choose.
+A dark, professional desktop app for downloading YouTube links as **MP3 (320K) · M4A · MP4 (up to 2160p)** — with a proper queue, parallel downloads, history, and an engine that keeps itself up to date.
 
-## Download
+Cross-platform: **Linux** (primary) and **Windows**, from the same codebase. No accounts, no telemetry, no uploads — everything stays on your PC.
 
-Go to the [Releases page](https://github.com/avinabasarker/MeTube/releases/latest) and download `MeTubeShip.zip`. No installation, no account.
+<img src="assets/icons/app_256.png" width="96" alt="MeTube icon">
 
-- Extract the **whole folder** somewhere (Desktop, `D:\Apps`, a USB stick — not Program Files). Keep `MeTube.exe` and the `bin\` folder together
-- Double-click `MeTube.exe`
-- Requires Windows 10/11 (64-bit) and an internet connection
+---
 
-**Note:** Windows SmartScreen will show a blue "Windows protected your PC" screen on first run, because the app is not code-signed. Click **More info → Run anyway**. This is normal for unsigned apps and does not mean anything was detected. If your antivirus complains, add the MeTube folder as an exclusion.
+## What's new in 2.0
 
-## What it does
+MeTube 2.0 is a full redesign and cross-platform port of the original Windows-only app.
 
-Paste one or many YouTube links (commas, newlines or semicolons between them), pick a format, and MeTube downloads them one by one with randomised delays, retries, and per-item pause / cancel / retry.
+- **New Ember UI** — near-black surfaces with a warm amber accent, collapsible sidebar, status-edge cards (the colored strip on each card tracks its state), compact icon actions with tooltips, quick-pick format chips, a designed empty state, subtle animations, drag & drop links onto the window, and a window that remembers its size and position. Bundled **Inter** font for identical rendering on Windows and Linux.
+- **Linux support** — native engine binaries (`yt-dlp_linux`, static `ffmpeg`/`ffprobe`), XDG data folders, desktop notifications, single-instance wake-up, keep-awake via `systemd-inhibit`, "reveal in file manager" via freedesktop D-Bus.
+- **Auto-updating engine** — a silent daily check downloads the newest yt-dlp, verifies it, and swaps it in atomically. A busy Windows binary is parked and applied on next launch.
+- **Parallel downloads** — run 1–4 downloads at once (default 1). Anti-bot delays are kept between starts.
+- **Manual start** — items wait in the queue until you press **Start** (switchable to fully automatic in Settings).
+- **Queue reorder** — drag queued cards with the grip dots on their left edge.
+- **Per-format subfolders** — `MP3/`, `M4A/`, `MP4/` inside your download folder (toggle).
+- **Browser cookies** — age-restricted / members-only videos via Firefox, Chrome, Chromium, Brave, Edge, Vivaldi, LibreWolf or Opera.
+- **Embedded subtitles** — soft subs inside MP4, no sidecar files (off by default, language list configurable).
+- **Download archive** — `data/archive.txt` remembers completed video IDs and silently skips them when pasted again.
+- **Auto-retry failed items** on the next launch (optional).
+- **Finish feedback** — desktop notification + a soft two-note chime when the queue drains.
+- **System tray** — Show/Hide window, Pause/Resume queue, Quit.
+- **History** capped at the last 100 downloads.
 
-- Formats: MP3 (320 kbps), M4A, MP4 (Best Available / 360p / 480p / 720p / 1080p / 1440p / 2160p). If the picked quality doesn't exist, MP4 falls back to the nearest lower quality instead of failing
-- Audio files get an embedded cover picture and title/artist tags
-- Bulk paste, automatic playlist expansion, silent duplicate skipping
-- History panel, full settings screen, silent Windows notification when the queue finishes
-- No accounts, no telemetry, no uploads — everything stays on your PC
+All the 1.x fundamentals are still here: per-card Pause/Resume/Cancel/Retry, bot-check client fallbacks with cooldown ladders, playlist expansion, duplicate skipping, queue restore after a crash, thumbnails, and disk-space guards.
 
-## First launch
+---
 
-A small window asks where your downloads should be saved. Browse to a folder or press **Use default** (`Downloads\MeTube`), then **Save and continue**. That's it — the folder is remembered and the picker never appears again unless you use **Settings → Reset settings**.
+## Quick start (Linux)
 
-The main window shows the folder it's using under the queue counter ("Saving to <folder>") — click it to open the folder in Explorer.
+### Standalone build (no Python needed)
 
-## Using MeTube
+1. Download `MeTube-2.0-linux.zip` from the [Releases page](../../releases/latest) and extract the **whole folder**.
+2. Start it:
 
-1. Paste links into the box at the bottom — commas, newlines or semicolons, any mix
-2. Pick a format (and quality, for MP4) at the top
-3. Click **Add to Queue** (or press `Ctrl+Enter`)
-4. Each card shows progress, speed and ETA. The countdown between downloads is the anti-bot delay, not a freeze
-5. Completed cards get **Show in folder** and **Open file** buttons
+   ```bash
+   ./MeTube
+   ```
 
-Every card has its own **Pause / Resume / Cancel** while running and **Retry** after a failure. A failed item never blocks the rest of the queue.
+3. First launch downloads the engine (yt-dlp + ffmpeg, ~100 MB, one time). The **Add to Queue** button shows progress while it says *Preparing engine…* and activates once everything is verified.
+4. A small window asks where downloads should be saved (default `~/Downloads/MeTube`), then you're done.
+
+Optional — add MeTube to your application menu:
+
+```bash
+./install-desktop.sh               # adds the menu entry with the icon
+./install-desktop.sh --uninstall   # removes it again
+```
+
+### Run from source
+
+```bash
+./run.sh
+```
+
+`run.sh` creates a virtualenv, installs the dependencies (needs `python3-tk` on Debian/Ubuntu: `sudo apt install python3 python3-venv python3-tk`), and starts the app.
+
+### Windows
+
+Run `run.bat` from the source tree (needs Python 3.10+ from [python.org](https://python.org) with *Add to PATH*), or build the standalone exe with `python scripts/build_ship_win.py` (PyInstaller, produces `dist\MeTube2.0-win\`).
+
+---
+
+## How to use
+
+1. **Paste links** into the box at the bottom — commas, newlines or semicolons, any mix. Drag & drop links from your browser onto the window also works.
+2. **Pick a format** — the quick chips (`MP3 Music`, `1080p MP4`, `Best MP4`) or the two dropdowns.
+3. **Add to Queue** (or `Ctrl+Enter`). Playlists expand automatically; a link like `watch?v=X&list=Y` adds only that video; duplicates are skipped silently; with the archive enabled, already-downloaded videos are skipped too.
+4. **Press Start** (in manual mode). Each card shows progress, speed and ETA; the header shows aggregate stats for the whole queue.
+5. Completed cards get **Show in folder** / **Open file** — or just double-click the card. Right-click any card for all actions.
 
 Good to know:
 
-- A link like `youtube.com/watch?v=X&list=Y` downloads only that video. Paste a pure playlist URL (`playlist?list=…`) to expand it into all its videos
-- The same video pasted twice (even in different link formats) is added once
+- A **failed item never blocks the queue** — the rest continues, and Retry brings it back.
+- The countdown between downloads is the **anti-bot delay**, not a freeze. On a bot check, MeTube retries with different YouTube clients (5 s), then cools down (60 s / 120 s / 240 s) automatically.
 - Two different videos with the same title are auto-renamed: `Song.mp3`, `Song (1).mp3`, …
-- The quality dropdown is greyed out for MP3/M4A — quality only applies to MP4
-- Your PC is kept awake while a queue runs, so overnight downloads don't die to sleep mode
-- Launching MeTube a second time just brings the running window to the front
+- The quality dropdown is greyed out for MP3/M4A — quality only applies to MP4.
+- Keep-awake holds an idle/sleep inhibitor while a queue runs, so overnight downloads survive.
+- Launching a second instance just brings the running window to the front.
+- On GNOME, tray icons need the *AppIndicator* extension; the in-app toast and notification still work everywhere.
 
-## Moving it to another PC
-
-Copy the one `MeTubeShip` folder — that's all it takes. It works immediately on the new machine; it asks once for a download folder and remembers it.
-
-- Copy only `MeTube.exe` instead? The app still runs and fetches the engine files into its data folder by itself on first launch (~230 MB, one time)
-- Copy the folder *with* `data\` if you want settings, queue and history to travel too. If the remembered download folder doesn't exist on the new machine, MeTube notices, switches to `MeTubeShip\downloads\`, saves that choice and tells you — nothing fails
-- Delete `data\` before copying if you want the new machine to start clean
+---
 
 ## Where your data lives
 
-Everything MeTube remembers sits next to the exe:
+Everything sits in `data/` next to the executable (falls back to `%APPDATA%\MeTube` on Windows / `~/.local/share/MeTube` on Linux when the folder is read-only):
 
-MeTubeShip
-├─ MeTube.exe
-├─ README.txt
-├─ bin\ yt-dlp.exe · ffmpeg.exe · ffprobe.exe
-└─ data\ created on first run
-├─ settings.json your settings (download folder, format, delays…)
-├─ queue.json queue snapshot (offers a restore after a crash)
-├─ history.json download history
-├─ thumbs\ cached thumbnails
-├─ logs\app.log rolling application log
-├─ logs\crash.log only written if the app ever hits an unhandled error
-└─ bin\ engine files downloaded at runtime (if needed)
+```
+MeTube/
+├─ MeTube               the executable (or app.py when running from source)
+├─ data/                created on first run
+│  ├─ settings.json     your settings
+│  ├─ queue.json        queue snapshot (offers a restore after a crash)
+│  ├─ history.json      last 100 download outcomes
+│  ├─ archive.txt       downloaded video IDs (when archive is enabled)
+│  ├─ thumbs/           cached thumbnails
+│  ├─ logs/app.log      rolling log
+│  ├─ logs/crash.log    written only on unhandled errors
+│  └─ bin/              engine files (auto-downloaded on first run)
+└─ install-desktop.sh   menu entry installer
+```
 
+### Manual engine install
 
+MeTube looks for the engine in `<exe folder>/bin` first, then `data/bin`, then downloads it itself. To install manually, create `bin/` next to the executable with exactly these names:
 
-If the exe's folder isn't writable (e.g. Program Files), MeTube falls back to `%APPDATA%\MeTube\` and says so in the log.
+| File | Source |
+|---|---|
+| `yt-dlp` (or `yt-dlp.exe` on Windows) | `https://github.com/yt-dlp/yt-dlp/releases/latest` |
+| `ffmpeg` / `ffprobe` | `https://github.com/yt-dlp/FFmpeg-Builds/releases` (linux64 / win64 gpl builds) |
+
+On Linux, make sure the files are executable (`chmod +x`). Wrong names (`yt-dlp (1)`, `FFMPEG.EXE`, `yt-dlp.txt`) will not be found.
+
+---
 
 ## Troubleshooting
 
 | Symptom | What to do |
 |---|---|
-| **"Add to Queue" stuck on "Preparing engine…"** | Create a `bin\` folder next to MeTube.exe containing `yt-dlp.exe`, `ffmpeg.exe`, `ffprobe.exe` (see below), then restart |
-| **"Sign in to confirm you're not a bot" / HTTP 429** | YouTube's bot check, usually after many downloads. MeTube retries with a different client after 5 s, then cools down (60 s / 120 s / 240 s) automatically. Still failing? Wait a while, press **Retry** |
-| **Nothing downloads at all** | Check your internet, press **Retry**, then update the engine: Settings → **Check for yt-dlp update now** |
-| **"HTTP Error 403"** | Transient YouTube hiccup — MeTube retries automatically (15 s, 30 s) |
-| **MP4 conversion fails / "Postprocessing: Error"** | `ffmpeg.exe` or `ffprobe.exe` is missing or damaged → Settings → **Re-download components** |
-| **Files land in the wrong folder** | Settings → Download folder → Browse → Save. Applies from the next item, no restart needed |
-| **After moving to another PC, downloads go somewhere else** | The remembered folder doesn't exist there — MeTube switched to `MeTubeShip\downloads\` and told you. Pick a new folder in Settings if you prefer |
-| **"Not enough free disk space"** | The download drive (or `%TEMP%`) is nearly full. Free space, press **Retry** — nothing half-downloads |
-| **The app vanishes on startup** | Open `data\logs\crash.log` — it contains the full error |
-| **The queue looks stuck** | Open `data\logs\app.log` — every download logs its start, folder and outcome |
-| **Quality dropdown greyed out** | Deliberate — quality only applies to MP4 |
+| **"Preparing engine…" for a long time** | First run downloads ~100 MB. If it fails, check your internet; or drop the three files into `bin/` yourself (table above). |
+| **"Sign in to confirm you're not a bot" / HTTP 429** | YouTube's bot check. MeTube switches clients and cools down automatically; for persistent cases enable **Settings → Features → Browser cookies** (works while your browser is closed for Firefox). |
+| **Nothing downloads at all** | Settings → Engine & Updates → **Check for updates now**. Old yt-dlp builds are the #1 cause. |
+| **MP4 conversion fails** | Settings → Engine & Updates → **Re-download engine**. |
+| **Files land in the wrong folder** | Settings → Downloads → change the folder. Applies from the next item, no restart. |
+| **"Not enough free disk space"** | Free space and press Retry — MeTube checks before starting, so nothing half-downloads. |
+| **App vanished on startup** | Open `data/logs/crash.log` — it contains the full traceback. |
+| **Queue looks stuck** | Open `data/logs/app.log` — every download logs its start, folder and outcome. |
+| **Quality dropdown greyed out** | Deliberate — quality only applies to MP4. |
+| **Second launch does nothing new** | Single-instance by design; the running window comes to the front. |
 
-Tip: **Settings → Open logs folder** jumps straight to the logs.
+---
 
-## The engine files (do not rename these)
+## Building from source
 
-MeTube looks for three files in a folder named `bin` directly next to `MeTube.exe`:
+```bash
+python3 -m pip install -r requirements-build.txt
+python3 scripts/make_assets.py          # regenerate icons (already provided)
+python3 scripts/build_ship.py           # Linux  -> dist/MeTube2.0-linux/
+python3 scripts/build_ship_win.py       # Windows -> dist\MeTube2.0-win\
+```
 
-MeTubeShip
-└─ bin
-├─ yt-dlp.exe ← EXACT name, lowercase, no suffix
-├─ ffmpeg.exe ← EXACT name
-└─ ffprobe.exe ← EXACT name
+## Tests
 
+```bash
+python3 scripts/selftest.py             # 73 logic checks, no GUI
+python3 scripts/pipeline_test.py        # real engine: downloads, queue, archive
+xvfb-run python3 scripts/ui_smoke.py    # headless UI test + screenshots
+xvfb-run python3 scripts/app_integration_test.py   # full app, real engine
+```
 
-Names matter: `yt-dlp (1).exe`, `FFMPEG.EXE` or `yt-dlp.exe.txt` will not be found.
+## Project layout
 
-MeTube checks `<folder of MeTube.exe>\bin` first, then the data folder's `bin`. If neither has all three, it downloads them itself (the Add button shows "Preparing engine…" while it does).
+```
+app.py                  entry point: window, views, event pump, tray, drag&drop
+metube/
+├─ config.py            path resolution (portable data dir, XDG / APPDATA)
+├─ binaries.py          engine resolution, validation, bootstrap download
+├─ updater.py           daily yt-dlp auto-update (atomic, validated)
+├─ downloader.py        yt-dlp command building, execution, failure parsing
+├─ engine.py            parallel queue workers, manual start, reorder
+├─ metadata.py          throttled title/thumbnail fetcher
+├─ models.py            QueueItem + status vocabulary
+├─ settings.py          settings defaults + persistence
+├─ store.py             queue / history (cap 100) / archive persistence
+├─ theme.py             Ember palette + fonts + icon tinting
+├─ fonts.py             bundled Inter installation (GDI / fontconfig)
+├─ keepawake.py         sleep inhibitor (Windows API / systemd-inhibit)
+├─ notify.py            desktop notification (winotify / notify-send)
+├─ sound.py             synthesised finish chime
+├─ single_instance.py   named mutex (Win) / flock + unix socket (POSIX)
+├─ logger.py            rotating log + crash log + error dialog
+└─ ui/                  sidebar, cards, views, widgets, dialogs
+scripts/                asset generation, builds, tests
+assets/                 icons (app, tray, UI glyphs) + Inter fonts
+```
 
-Official sources:
-
-- yt-dlp: `https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe`
-- ffmpeg/ffprobe: `https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip` (the zip nests them inside `ffmpeg-master-latest-win64-gpl\bin\` — copy `ffmpeg.exe` and `ffprobe.exe` out of it)
+---
 
 ## Personal use
 

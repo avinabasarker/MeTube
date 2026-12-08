@@ -1,13 +1,15 @@
 """yt-dlp engine: command construction, execution and stdout parsing.
 
-The stdout contract (verified against yt-dlp 2026.08.19) with
-``--quiet --no-warnings`` is:
+The stdout contract with ``--quiet --no-warnings`` is:
 
     PROG|  51.6%|  24.55MiB/s|00:00
     <absolute path of the final file>
 
 stderr is captured separately and never merged into stdout; it is used for
 error classification only.
+
+2.0 additions: per-OS decoding, browser-cookie support, embedded subtitles
+for MP4, and archive-driven duplicate skipping done at the app level.
 """
 
 from __future__ import annotations
@@ -35,28 +37,29 @@ from .utils import (
 
 log = logging.getLogger("metube.downloader")
 
+IS_WINDOWS = os.name == "nt"
+
 
 def decode_output(data: bytes) -> str:
     """Decode a line of yt-dlp output without losing characters.
 
-    yt-dlp on Windows writes messages such as "Sign in to confirm you’re not a
-    bot" with a single 0x92 byte (the ANSI code page's curly apostrophe) even
-    when ``PYTHONIOENCODING=utf-8`` is set, because the pipe was not opened by
-    Python.  Decoding that strictly as UTF-8 produced U+FFFD, which hid the
-    real message from the classifier and put a mojibake character on the queue
-    card.  Try UTF-8 first, then fall back to the code page.
+    Windows pipes can carry ANSI code-page bytes (a lone 0x92 curly
+    apostrophe even with PYTHONIOENCODING=utf-8), so Windows falls back to
+    cp1252.  Linux pipes are UTF-8; a strict decode with replacement keeps
+    the classifier and the queue card readable.
     """
     if not data:
         return ""
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        return data.decode("cp1252", errors="replace")
+        if IS_WINDOWS:
+            return data.decode("cp1252", errors="replace")
+        return data.decode("utf-8", errors="replace")
 
 
 # Typographic punctuation (and the replacement character, in case a stream was
-# already damaged) is folded to ASCII before the classifiers match, so a
-# bot-check sentence is recognised whatever the pipe did to its apostrophe.
+# already damaged) is folded to ASCII before the classifiers match.
 _PUNCT_FOLD = str.maketrans(
     {
         "\u2019": "'",
@@ -72,8 +75,8 @@ _PUNCT_FOLD = str.maketrans(
 
 
 def _fold(text: str) -> str:
-    """Lower-case text with typographic punctuation normalised to ASCII."""
     return (text or "").translate(_PUNCT_FOLD).lower()
+
 
 PROG_PREFIX = "PROG|"
 PROGRESS_TEMPLATE = (
@@ -90,25 +93,27 @@ def _base_argv() -> list[str]:
 
     The URL is added exactly once, at the *end* of the completed argument list.
     Passing it in the middle as well makes yt-dlp treat it as a second input
-    and download the same video twice (verified: `--print` fired twice), which
-    doubled every download's work.
+    and download the same video twice.
     """
     ytdlp = binaries.resolve_binary(binaries.YTDLP_NAME)
     if ytdlp is None:
-        raise FileNotFoundError("yt-dlp.exe not found")
+        raise FileNotFoundError("yt-dlp not found")
     return [str(ytdlp)]
 
 
-def build_command(item: QueueItem, folder: Path, player_client: str = "") -> tuple[list[str], str]:
+def build_command(
+    item: QueueItem,
+    folder: Path,
+    player_client: str = "",
+    settings: Optional[dict] = None,
+) -> tuple[list[str], str]:
     """Return (argv, base_title) for one download.
 
     The download folder is read at the moment the download starts, never
-    cached (regression B5).  ``player_client`` overrides YouTube's client for
-    this attempt only; empty means "use yt-dlp's own default clients".
+    cached.  ``player_client`` overrides YouTube's client for this attempt
+    only; empty means "use yt-dlp's own default clients".
     """
-    # yt-dlp resolves a relative ``-o`` template against its own working
-    # directory (and drops a leading dot), so the folder is made absolute here
-    # as well - the downloader is safe to call from anywhere.
+    settings = settings or {}
     folder = config.resolve_download_folder(folder)
     folder.mkdir(parents=True, exist_ok=True)
 
@@ -172,8 +177,40 @@ def build_command(item: QueueItem, folder: Path, player_client: str = "") -> tup
             "jpg",
         ]
 
+    # --- browser cookies (age-restricted / members-only) -----------------
+    cookies = cookies_browser(settings)
+    if cookies:
+        argv += ["--cookies-from-browser", cookies]
+        # The cookie clients need YouTube's n challenge solved; without a
+        # runtime YouTube serves storyboards only (see _CHALLENGE_MARKERS).
+        argv += binaries.js_runtime_args()
+
+    # --- embedded subtitles (MP4 only, soft subs, no sidecar file) -------
+    if item.fmt == "MP4" and bool(settings.get("subtitles_enabled", False)):
+        langs = "en"
+        try:
+            langs = str(
+                settings_module_langs(settings.get("subtitle_langs")) or "en"
+            )
+        except Exception:  # noqa: BLE001 - fall back to the default
+            langs = "en"
+        argv += [
+            "--embed-subs",
+            "--sub-langs",
+            langs,
+            "--sub-format",
+            "srt/vtt/best",
+        ]
+
     argv.append(item.url)
     return _with_client(argv, player_client), base_title
+
+
+def settings_module_langs(raw) -> str:
+    """Normalise a raw subtitle language string ("en, HI ; fr")."""
+    parts = [p.strip().lower() for p in str(raw or "en").replace(";", ",").split(",")]
+    parts = [p for p in parts if p]
+    return ",".join(parts) if parts else "en"
 
 
 # --------------------------------------------------------------------------
@@ -207,9 +244,17 @@ _BOT_MARKERS = (
     "http error 429",
     "too many requests",
     "sign in to confirm you're not a bot",
-    "sign in to confirm you’re not a bot",
+    "sign in to confirm you're not a bot",
     "confirm you're not a bot",
-    "confirm you’re not a bot",
+    "confirm you're not a bot",
+)
+
+# yt-dlp's "no usable format" errors.  Shared with the cookie-challenge branch
+# below: with a cookie session the same wording means the JavaScript challenge
+# was not solved, which deserves its own sentence.
+_NO_FORMAT_MARKERS = (
+    "no video formats found",
+    "requested format is not available",
 )
 
 _PERMANENT_MARKERS = (
@@ -225,13 +270,12 @@ _PERMANENT_MARKERS = (
     "account has been terminated",
     "not available in your country",
     "video is not available",
-    "no video formats found",
-    "requested format is not available",
     "this live event will begin",
     "premieres in",
     "this live stream recording is not available",
     "members-only",
     "no such file or directory",
+    *_NO_FORMAT_MARKERS,
 )
 
 _TRANSIENT_MARKERS = (
@@ -252,25 +296,54 @@ _TRANSIENT_MARKERS = (
     "remote end closed connection",
 )
 
+# A cookie store that cannot be read is a configuration problem: every retry
+# re-reads the same unreadable profile.  "could not find chrome cookies
+# database" used to fall through to TRANSIENT and burn three useless attempts.
+_COOKIE_MARKERS = (
+    "cookies database",
+    "cookie database",
+    "failed to decrypt with dpapi",
+    "could not copy chrome cookie database",
+    "could not read cookies",
+    "no cookies found",
+)
+
+# yt-dlp solves YouTube's ``n`` challenge with a JavaScript runtime.  The
+# cookie-capable clients need that challenge solved, so with cookies configured
+# and no runtime YouTube answers with storyboards only ("no video formats
+# found"); the same build without cookies asks a client that needs no
+# challenge and the video downloads normally.  Retrying cannot install a
+# runtime, so this is permanent too.
+_CHALLENGE_MARKERS = (
+    # yt-dlp's own warnings, when they are not suppressed...
+    "n challenge solving failed",
+    "no supported javascript runtime",
+    "only images are available for download",
+    # ...and the bare error the app actually sees, because downloads run with
+    # --no-warnings so the warnings above never reach stderr.
+    *_NO_FORMAT_MARKERS,
+)
+
+_COOKIE_BROWSERS = (
+    "chrome",
+    "chromium",
+    "edge",
+    "brave",
+    "firefox",
+    "opera",
+    "vivaldi",
+    "safari",
+)
+
 BOT = "bot"
 PERMANENT = "permanent"
 TRANSIENT = "transient"
 
-# YouTube's default (web) clients answer an increasing share of requests with
-# "Sign in to confirm you're not a bot" instead of media or metadata.  The
-# request is fine and the link is fine - YouTube just wants a different
-# ``player_client`` to ask.  These are the clients that still serve video
-# without cookies, in the order they are tried; every step also keeps working
-# if YouTube later blocks one of them.
 BOT_CLIENT_FALLBACKS = ("android", "tv_embedded")
 
 
 def _with_client(argv: list[str], player_client: str) -> list[str]:
-    """Insert ``--extractor-args youtube:player_client=...`` before the URL.
-
-    Every yt-dlp command in this module ends with the URL, so this is the one
-    place that knows how to add a client override.
-    """
+    """Insert ``--extractor-args youtube:player_client=...`` before the URL."""
     if not player_client:
         return list(argv)
     return (
@@ -280,30 +353,82 @@ def _with_client(argv: list[str], player_client: str) -> list[str]:
     )
 
 
-def classify_failure(stderr: str) -> tuple[str, str]:
-    """Return (kind, human_reason)."""
+def cookies_browser(settings) -> str:
+    """The configured cookie browser, or "" when cookies are off."""
+    try:
+        value = str(settings.get("cookies_browser") or "").strip().lower()
+    except Exception:  # noqa: BLE001 - a bad settings object must not break a run
+        return ""
+    return "" if value in ("", "none") else value
+
+
+def _hit(text: str, markers: tuple[str, ...]) -> bool:
+    """True when any marker appears in the already-folded text."""
+    return any(marker in text for marker in markers)
+
+
+def _cookie_failure_reason(text: str, browser: str = "") -> str:
+    """One actionable sentence for an unreadable cookie source.
+
+    ``browser`` is the profile the user configured: yt-dlp's Brave and Edge
+    errors both mention Chrome's database, so the stderr alone names the wrong
+    browser.
+    """
+    name = browser or next((item for item in _COOKIE_BROWSERS if item in text), "")
+    profile = f"the {name.title()} profile" if name else "the browser profile"
+    if "locked" in text or "could not copy" in text:
+        return (
+            f"could not read cookies: {profile} is locked - close the browser "
+            "and press Retry, or export a cookies.txt file (Settings \u2192 Cookies)"
+        )
+    if "dpapi" in text or "decrypt" in text:
+        return (
+            f"could not read cookies: Windows could not decrypt {profile} - "
+            "export a cookies.txt file and use that instead (Settings \u2192 Cookies)"
+        )
+    return (
+        f"could not read cookies from {profile} - pick another browser or use "
+        "a cookies.txt export (Settings \u2192 Cookies)"
+    )
+
+
+def _challenge_failure_reason() -> str:
+    return (
+        "YouTube offered no downloadable format for the cookie session: solving "
+        "its JavaScript challenge needs the deno JavaScript runtime. Downloads "
+        "work with cookies off - untick Settings \u2192 Cookies, or press "
+        "Re-download engine there to fetch it"
+    )
+
+
+def classify_failure(stderr: str, browser: str = "") -> tuple[str, str]:
+    """Return (kind, human_reason).
+
+    ``browser`` is the configured cookie profile, "" when cookies are off; the
+    presence of a profile is what distinguishes "no formats" from a solved
+    challenge, so one parameter carries both facts.  Cookie problems are
+    permanent: retrying re-reads the same unreadable profile, and no retry
+    installs a JavaScript runtime.
+    """
     text = _fold(stderr)
     reason = extract_error_message(stderr)
 
-    for marker in _BOT_MARKERS:
-        if marker in text:
-            return BOT, reason or "YouTube asked us to prove we are not a bot"
-    for marker in _PERMANENT_MARKERS:
-        if marker in text:
-            return PERMANENT, reason
-    for marker in _TRANSIENT_MARKERS:
-        if marker in text:
-            return TRANSIENT, reason
+    if _hit(text, _COOKIE_MARKERS):
+        return PERMANENT, _cookie_failure_reason(text, browser)
+    if browser and _hit(text, _CHALLENGE_MARKERS):
+        return PERMANENT, _challenge_failure_reason()
+
+    if _hit(text, _BOT_MARKERS):
+        return BOT, reason or "YouTube asked us to prove we are not a bot"
+    if _hit(text, _PERMANENT_MARKERS):
+        return PERMANENT, reason
+    if _hit(text, _TRANSIENT_MARKERS):
+        return TRANSIENT, reason
     return TRANSIENT, reason or "download failed"
 
 
 def extract_error_message(stderr: str) -> str:
-    """Pull one short, actionable sentence out of yt-dlp's stderr.
-
-    yt-dlp wraps failures in a lot of machinery -- ``(caused by ...)`` chains,
-    a bug-report footer, and a version reminder -- none of which belongs on a
-    queue card.  Keep the first clause and cap the length.
-    """
+    """Pull one short, actionable sentence out of yt-dlp's stderr."""
     lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
     message = ""
     for line in reversed(lines):
@@ -353,13 +478,14 @@ def run_download(
     folder: Path,
     *,
     player_client: str = "",
+    settings: Optional[dict] = None,
     on_progress: Callable[[str, str, str], None] | None = None,
     on_filepath: Callable[[str], None] | None = None,
     register_proc: Callable[[subprocess.Popen], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> DownloadResult:
     """Run one yt-dlp download to completion (or cancellation)."""
-    argv, base_title = build_command(item, folder, player_client)
+    argv, base_title = build_command(item, folder, player_client, settings)
     log.info(
         "download start: %s -> %s%s",
         item.url,
@@ -368,7 +494,6 @@ def run_download(
     )
     log.debug("argv: %s", argv)
 
-    creationflags = NO_WINDOW
     try:
         proc = subprocess.Popen(
             argv,
@@ -376,11 +501,8 @@ def run_download(
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
             # Bytes, not text: yt-dlp mixes UTF-8 and ANSI code-page bytes in
-            # the same pipe (see decode_output), and a single 0x92 would
-            # otherwise turn a whole bot-check message into mojibake.  Line
-            # buffering is not available in binary mode; both readers iterate
-            # whole lines anyway.
-            creationflags=creationflags,
+            # the same pipe on Windows; both readers iterate whole lines.
+            creationflags=NO_WINDOW,
             env=_subprocess_env(),
         )
     except OSError as exc:
@@ -494,13 +616,7 @@ def _run_ytdlp(argv: list[str], timeout: int) -> YtdlpOutput:
 
 
 def _run_ytdlp_with_clients(argv: list[str], timeout: int) -> YtdlpOutput:
-    """One-shot yt-dlp call that steps down the client ladder on a bot check.
-
-    Metadata and playlist expansion hit the same bot check as a download; a
-    title lookup that gives up would also rename the file after the bare video
-    id, so the fallback matters here too.  A non-bot failure is returned as-is
-    - switching clients cannot fix a private or deleted video.
-    """
+    """One-shot yt-dlp call that steps down the client ladder on a bot check."""
     last: YtdlpOutput | None = None
     for client in ("",) + BOT_CLIENT_FALLBACKS:
         proc = _run_ytdlp(_with_client(argv, client), timeout)
@@ -519,11 +635,11 @@ def _run_ytdlp_with_clients(argv: list[str], timeout: int) -> YtdlpOutput:
     return last
 
 
-def probe_metadata(url: str, timeout: int = 60) -> dict:
+def probe_metadata(url: str, timeout: int = 60, settings: Optional[dict] = None) -> dict:
     """``--dump-json --no-playlist`` for a single video."""
     ytdlp = binaries.resolve_binary(binaries.YTDLP_NAME)
     if ytdlp is None:
-        raise FileNotFoundError("yt-dlp.exe not found")
+        raise FileNotFoundError("yt-dlp not found")
     argv = [
         str(ytdlp),
         "--dump-json",
@@ -531,8 +647,12 @@ def probe_metadata(url: str, timeout: int = 60) -> dict:
         "--quiet",
         "--no-warnings",
         "--no-mtime",
-        url,
     ]
+    cookies = cookies_browser(settings or {})
+    if cookies:
+        argv += ["--cookies-from-browser", cookies]
+        argv += binaries.js_runtime_args()
+    argv.append(url)
     proc = _run_ytdlp_with_clients(argv, timeout)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or "metadata lookup failed").strip()[-300:])
@@ -542,11 +662,11 @@ def probe_metadata(url: str, timeout: int = 60) -> dict:
     return json.loads(line[0])
 
 
-def expand_playlist(url: str, timeout: int = 120) -> list[str]:
+def expand_playlist(url: str, timeout: int = 120, settings: Optional[dict] = None) -> list[str]:
     """``--flat-playlist --print id`` -> list of 11-char video ids."""
     ytdlp = binaries.resolve_binary(binaries.YTDLP_NAME)
     if ytdlp is None:
-        raise FileNotFoundError("yt-dlp.exe not found")
+        raise FileNotFoundError("yt-dlp not found")
     argv = [
         str(ytdlp),
         "--flat-playlist",
@@ -554,8 +674,12 @@ def expand_playlist(url: str, timeout: int = 120) -> list[str]:
         "id",
         "--quiet",
         "--no-warnings",
-        url,
     ]
+    cookies = cookies_browser(settings or {})
+    if cookies:
+        argv += ["--cookies-from-browser", cookies]
+        argv += binaries.js_runtime_args()
+    argv.append(url)
     proc = _run_ytdlp_with_clients(argv, timeout)
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or "playlist expansion failed").strip()[-300:])

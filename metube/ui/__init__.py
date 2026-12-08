@@ -1,1 +1,1 @@
-"""Widgets for the MeTube window."""
+"""MeTube 2.0 UI package."""

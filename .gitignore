@@ -5,13 +5,8 @@ build/
 dist/
 data/
 downloads/
-evidence/
 *.log
-*.rar
 *.zip
-Thumbs.db
-Desktop.ini
-tmpdl_*/
 bin/
-.e2e/
 .testdata/
+.DS_Store

@@ -6,8 +6,9 @@ import dataclasses
 import uuid
 from typing import Any, Optional
 
-# Exact status strings from the spec (Section 6).
+# Exact status strings (Section 6 of the original spec, extended for 2.0).
 STATUS_QUEUED = "Queued"
+STATUS_STARTING = "Starting…"
 STATUS_PAUSED = "Paused"
 STATUS_COMPLETED = "Completed ✓"
 STATUS_CANCELLED = "Cancelled"
@@ -38,9 +39,16 @@ QUALITY_HEIGHT = {
 # States in which an item is finished and the queue may advance past it.
 TERMINAL_STATUSES = (STATUS_COMPLETED, STATUS_CANCELLED)
 
+# Formats that map to a subfolder when per-format folders are enabled.
+FORMAT_FOLDER = {"MP3": "MP3", "M4A": "M4A", "MP4": "MP4"}
+
 
 def is_terminal(status: str) -> bool:
-    return status == STATUS_COMPLETED or status == STATUS_CANCELLED or status.startswith("Failed")
+    return (
+        status == STATUS_COMPLETED
+        or status == STATUS_CANCELLED
+        or status.startswith("Failed")
+    )
 
 
 def status_starting_in(seconds: int) -> str:
