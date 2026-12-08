@@ -44,7 +44,7 @@ All the 1.x fundamentals are still here: per-card Pause/Resume/Cancel/Retry, bot
 
 ### Standalone build (no Python needed)
 
-1. Download `MeTube-2.0-linux.zip` from the [Releases page](../../releases/latest) and extract the **whole folder**.
+1. Build the folder once with `python3 scripts/build_ship.py` (it writes `dist/MeTube2.0-linux/`). This release publishes the Windows exe only.
 2. Start it:
 
    ```bash
