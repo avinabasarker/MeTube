@@ -88,18 +88,6 @@ object Queue {
             .forEach { item -> update(item.id) { it.copy(status = QueueItem.PAUSED) } }
     }
 
-    fun activeCount(): Int =
-        _items.value.count { it.status == QueueItem.STARTING || it.status == QueueItem.QUEUED }
-
-    fun clearFinished() {
-        synchronized(this) {
-            _items.value = _items.value.filterNot {
-                QueueItem.isTerminal(it.status) && it.status != QueueItem.COMPLETED
-            }
-        }
-        persist()
-    }
-
     // --- persistence -----------------------------------------------------
 
     private fun persist() {

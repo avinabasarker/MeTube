@@ -35,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -113,11 +114,6 @@ class DownloadService : Service() {
                 Queue.remove(id)
                 updateNotification()
             }
-            ACTION_STOP -> {
-                running.forEach { (_, processId) -> Engine.cancel(processId) }
-                stopSelf()
-                return START_NOT_STICKY
-            }
         }
 
         updateNotification()
@@ -179,19 +175,29 @@ class DownloadService : Service() {
         }
         updateNotification()
 
+        awaitEngine()?.let { reason ->
+            Queue.update(id) { it.copy(status = QueueItem.failed(reason)) }
+            return
+        }
+
         val workDir = File(cacheDir, "dl/$id").apply {
             deleteRecursively()
             mkdirs()
         }
-        val request = Engine.buildRequest(item.url, item.fmt, item.quality, workDir)
 
         val result = withContext(Dispatchers.IO) {
-            Engine.execute(request, processId) { percent, eta, line ->
-                val current = Queue.get(id) ?: return@execute
+            Engine.download(
+                url = item.url,
+                fmt = item.fmt,
+                quality = item.quality,
+                outDir = workDir,
+                processId = processId,
+            ) { percent, eta, line ->
+                val current = Queue.get(id) ?: return@download
                 if (current.status == QueueItem.PAUSED || current.status == QueueItem.CANCELLED) {
-                    return@execute
+                    return@download
                 }
-                if (percent - current.progress < 1f && percent < 100f) return@execute
+                if (percent - current.progress < 1f && percent < 100f) return@download
                 Queue.update(id) {
                     it.copy(
                         progress = percent,
@@ -208,26 +214,19 @@ class DownloadService : Service() {
         }
 
         val latest = Queue.get(id)
-        if (latest == null) {
-            workDir.deleteRecursively()
-            return
-        }
-        if (latest.status == QueueItem.PAUSED || latest.status == QueueItem.CANCELLED) {
+        if (latest == null ||
+            latest.status == QueueItem.PAUSED ||
+            latest.status == QueueItem.CANCELLED
+        ) {
             workDir.deleteRecursively()
             return
         }
 
-        if (!result.ok) {
-            workDir.deleteRecursively()
-            val reason = result.error.ifBlank { "yt-dlp failed" }
-            Queue.update(id) { it.copy(status = QueueItem.failed(shorten(reason)), speed = "") }
-            return
-        }
-
-        val file = Engine.newestFile(workDir)
+        val file = result.getOrNull()
         if (file == null) {
             workDir.deleteRecursively()
-            Queue.update(id) { it.copy(status = QueueItem.failed("no file was written")) }
+            val reason = result.exceptionOrNull()?.message ?: "yt-dlp failed"
+            Queue.update(id) { it.copy(status = QueueItem.failed(shorten(reason)), speed = "") }
             return
         }
 
@@ -249,6 +248,20 @@ class DownloadService : Service() {
         } finally {
             workDir.deleteRecursively()
         }
+    }
+
+    /**
+     * The engine unpacks Python and FFmpeg on first run. No download may start
+     * before that ends, so the worker waits here instead of the screen.
+     */
+    private suspend fun awaitEngine(): String? {
+        val app = MetubeApp.instance ?: return "the app is not ready"
+        repeat(120) {
+            if (app.engineReady) return null
+            app.engineError?.let { return "engine failed to start: $it" }
+            delay(500)
+        }
+        return "the engine is still unpacking - press Retry in a minute"
     }
 
     private fun pauseOne(id: String) {
@@ -341,7 +354,6 @@ class DownloadService : Service() {
         const val ACTION_CANCEL_ONE = "com.metube.app.CANCEL_ONE"
         const val ACTION_RETRY_ONE = "com.metube.app.RETRY_ONE"
         const val ACTION_REMOVE_ONE = "com.metube.app.REMOVE_ONE"
-        const val ACTION_STOP = "com.metube.app.STOP"
 
         private const val EXTRA_URL = "url"
         private const val EXTRA_FMT = "fmt"

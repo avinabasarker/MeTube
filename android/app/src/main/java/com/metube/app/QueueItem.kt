@@ -30,8 +30,6 @@ data class QueueItem(
     val eta: String = "",
     val message: String = "",
 ) {
-    val isRunning: Boolean get() = status == STARTING
-
     companion object {
         const val QUEUED = "Queued"
         const val STARTING = "Starting…"
@@ -41,9 +39,6 @@ data class QueueItem(
         const val FAILED_PREFIX = "Failed: "
 
         fun failed(reason: String) = FAILED_PREFIX + reason
-
-        fun isTerminal(status: String): Boolean =
-            status == COMPLETED || status == CANCELLED || status.startsWith(FAILED_PREFIX)
 
         fun isFailed(status: String): Boolean = status.startsWith(FAILED_PREFIX)
 

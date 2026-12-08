@@ -22,21 +22,59 @@ import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
 
 /**
- * Builds the yt-dlp argument list for one item. The option order and values
- * mirror `metube/downloader.py` so a file downloaded on the phone matches the
- * one downloaded on the desktop.
+ * Runs yt-dlp for one item. The options mirror `metube/downloader.py`, so a
+ * file downloaded on the phone matches the one downloaded on the desktop.
  */
 object Engine {
 
-    data class Result(val file: File?, val message: String)
+    private val MEDIA_EXTENSIONS = setOf("mp3", "m4a", "mp4")
 
-    fun buildRequest(
+    /**
+     * Download one link into [outDir]. Returns the finished file, or the
+     * failure as an exception with a message fit for a card.
+     */
+    fun download(
         url: String,
         fmt: String,
         quality: String,
         outDir: File,
+        processId: String,
         subtitles: Boolean = false,
         subtitleLangs: String = "en",
+        onProgress: (Float, Long, String) -> Unit,
+    ): Result<File> {
+        val request = buildRequest(url, fmt, quality, outDir, subtitles, subtitleLangs)
+        val response = try {
+            YoutubeDL.getInstance().execute(
+                request = request,
+                processId = processId,
+                callback = { percent: Float, eta: Long, line: String ->
+                    onProgress(percent, eta, line)
+                },
+            )
+        } catch (e: Exception) {
+            return Result.failure(Exception(e.message ?: e.javaClass.simpleName))
+        }
+        val file = resolveOutput(response.out, outDir)
+            ?: return Result.failure(Exception("yt-dlp finished but wrote no file"))
+        return Result.success(file)
+    }
+
+    fun cancel(processId: String) {
+        try {
+            YoutubeDL.getInstance().destroyProcessById(processId)
+        } catch (_: Exception) {
+            // Nothing was running for that id.
+        }
+    }
+
+    private fun buildRequest(
+        url: String,
+        fmt: String,
+        quality: String,
+        outDir: File,
+        subtitles: Boolean,
+        subtitleLangs: String,
     ): YoutubeDLRequest {
         val request = YoutubeDLRequest(url)
         request.addOption("--quiet")
@@ -48,6 +86,8 @@ object Engine {
         request.addOption("--no-mtime")
         request.addOption("--no-playlist")
         request.addOption("-o", File(outDir, "%(title)s.%(ext)s").absolutePath)
+        // yt-dlp prints the final path, so we do not have to guess the file.
+        request.addOption("--print", "after_move:%(filepath)s")
 
         when (fmt) {
             "MP4" -> {
@@ -84,42 +124,18 @@ object Engine {
         return request
     }
 
-    fun execute(
-        request: YoutubeDLRequest,
-        processId: String,
-        onProgress: (Float, Long, String) -> Unit,
-    ): YoutubeDLResponseWrapper {
-        return try {
-            val response = YoutubeDL.getInstance().execute(
-                request = request,
-                processId = processId,
-                callback = { progress: Float, eta: Long, line: String ->
-                    onProgress(progress, eta, line)
-                },
-            )
-            YoutubeDLResponseWrapper(true, response.out, "")
-        } catch (e: Exception) {
-            YoutubeDLResponseWrapper(false, "", e.message ?: e.javaClass.simpleName)
+    /**
+     * The path yt-dlp printed, or the newest media file in [dir] when the
+     * print line is missing. Fragments and leftover images are ignored.
+     */
+    private fun resolveOutput(out: String, dir: File): File? {
+        val printed = out.lineSequence().map { it.trim() }.lastOrNull { it.isNotEmpty() }
+        if (printed != null) {
+            val candidate = File(printed)
+            if (candidate.isFile && candidate.length() > 0) return candidate
         }
-    }
-
-    fun cancel(processId: String) {
-        try {
-            YoutubeDL.getInstance().destroyProcessById(processId)
-        } catch (_: Exception) {
-            // Nothing was running for that id.
-        }
-    }
-
-    /** Newest non-empty file in [dir], or null. */
-    fun newestFile(dir: File): File? =
-        dir.listFiles()
-            ?.filter { it.isFile && it.length() > 0 }
+        return dir.listFiles()
+            ?.filter { it.isFile && it.length() > 0 && it.extension.lowercase() in MEDIA_EXTENSIONS }
             ?.maxByOrNull { it.lastModified() }
-
-    data class YoutubeDLResponseWrapper(
-        val ok: Boolean,
-        val out: String,
-        val error: String,
-    )
+    }
 }

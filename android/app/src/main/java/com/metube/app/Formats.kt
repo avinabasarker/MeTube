@@ -42,12 +42,6 @@ object Formats {
         Triple("Best MP4", "MP4", "Best Available"),
     )
 
-    fun expectedExt(fmt: String): String = when (fmt) {
-        "MP3" -> ".mp3"
-        "M4A" -> ".m4a"
-        else -> ".mp4"
-    }
-
     fun mimeType(fmt: String): String = when (fmt) {
         "MP3" -> "audio/mpeg"
         "M4A" -> "audio/mp4"
