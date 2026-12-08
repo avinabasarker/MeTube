@@ -26,12 +26,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.Button
@@ -121,7 +123,10 @@ private fun QueueScreen() {
             modifier = Modifier.fillMaxWidth(),
         )
 
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+        ) {
             Formats.PRESETS.forEach { (label, presetFmt, presetQuality) ->
                 FilterChip(
                     selected = fmt == presetFmt && quality == presetQuality,
@@ -134,38 +139,13 @@ private fun QueueScreen() {
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Formats.ALL.forEach { option ->
-                FilterChip(
-                    selected = fmt == option,
-                    onClick = {
-                        fmt = option
-                        if (option != "MP4") quality = "Best Available"
-                    },
-                    label = { Text(option) },
-                )
-            }
+        ChipRow(Formats.ALL, fmt) { option ->
+            fmt = option
+            if (option != "MP4") quality = "Best Available"
         }
 
         if (fmt == "MP4") {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Formats.QUALITIES.take(4).forEach { option ->
-                    FilterChip(
-                        selected = quality == option,
-                        onClick = { quality = option },
-                        label = { Text(option) },
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Formats.QUALITIES.drop(4).forEach { option ->
-                    FilterChip(
-                        selected = quality == option,
-                        onClick = { quality = option },
-                        label = { Text(option) },
-                    )
-                }
-            }
+            ChipRow(Formats.QUALITIES, quality) { quality = it }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -290,6 +270,23 @@ private fun QueueCard(item: QueueItem) {
                     }
                 }
             }
+        }
+    }
+}
+
+/** One scrolling row of chips, so a long list never needs two rows. */
+@Composable
+private fun ChipRow(options: List<String>, selected: String, onSelect: (String) -> Unit) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+    ) {
+        options.forEach { option ->
+            FilterChip(
+                selected = option == selected,
+                onClick = { onSelect(option) },
+                label = { Text(option) },
+            )
         }
     }
 }
