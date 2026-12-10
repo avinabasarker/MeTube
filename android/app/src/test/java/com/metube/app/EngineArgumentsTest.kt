@@ -9,13 +9,13 @@ import java.io.File
 class EngineArgumentsTest {
 
     private val dir = File("/tmp/metube-test")
+    private val cookies = File("/tmp/metube-test/cookies.txt")
 
     private fun args(
         fmt: String,
         quality: String = "Best Available",
-        subtitles: Boolean = false,
-        langs: String = "en",
-    ) = Engine.arguments(fmt, quality, dir, subtitles, langs)
+        cookiesIn: File? = null,
+    ) = Engine.arguments(fmt, quality, dir, cookiesIn)
 
     private fun List<Pair<String, String?>>.value(flag: String): String? =
         firstOrNull { it.first == flag }?.second
@@ -75,13 +75,9 @@ class EngineArgumentsTest {
     }
 
     @Test
-    fun subtitlesOnlyForMp4AndOnlyWhenEnabled() {
-        assertFalse(args("MP4").has("--embed-subs"))
-        assertFalse(args("MP3", subtitles = true).has("--embed-subs"))
-
-        val withSubs = args("MP4", subtitles = true, langs = "en,hi")
-        assertTrue(withSubs.has("--embed-subs"))
-        assertEquals("en,hi", withSubs.value("--sub-langs"))
+    fun cookiesAreOnlyPassedWhenThereIsAFile() {
+        assertFalse(args("MP3").has("--cookies"))
+        assertEquals(cookies.absolutePath, args("MP3", cookiesIn = cookies).value("--cookies"))
     }
 
     @Test

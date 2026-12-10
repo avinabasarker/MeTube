@@ -62,6 +62,9 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:$youtubedlAndroid")
 
     testImplementation("junit:junit:4.13.2")
+    // The unit tests run on the JVM, where the stub org.json from android.jar
+    // throws. This is the real one, and only for tests.
+    testImplementation("org.json:json:20231013")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

@@ -34,6 +34,38 @@ class Settings(private val context: Context) {
             save()
         }
 
+    /** The format and quality the user picked last, used for shared links. */
+    var lastFormat: String
+        get() = (values["last_format"] as? String)?.takeIf { it in Formats.ALL } ?: "MP3"
+        set(value) {
+            values["last_format"] = value
+            save()
+        }
+
+    var lastQuality: String
+        get() = (values["last_quality"] as? String)?.takeIf { it in Formats.QUALITIES }
+            ?: "Best Available"
+        set(value) {
+            values["last_quality"] = value
+            save()
+        }
+
+    /** "updated 2026-12-09 16:07" after a direct yt-dlp download. */
+    var ytdlpNote: String
+        get() = values["ytdlp_note"] as? String ?: ""
+        set(value) {
+            values["ytdlp_note"] = value
+            save()
+        }
+
+    /** When the app last finished a yt-dlp update check. */
+    var engineCheckedAt: Long
+        get() = (values["engine_checked_at"] as? Number)?.toLong() ?: 0L
+        set(value) {
+            values["engine_checked_at"] = value
+            save()
+        }
+
     fun load() {
         if (!file.exists()) return
         try {
@@ -43,6 +75,7 @@ class Settings(private val context: Context) {
                     is Int -> values[key] = value
                     is String -> values[key] = value
                     is Boolean -> values[key] = value
+                    is Number -> values[key] = value.toLong()
                 }
             }
         } catch (_: Exception) {

@@ -35,6 +35,7 @@ object Queue {
     val items: StateFlow<List<QueueItem>> = _items
 
     private var file: File? = null
+    private var lastSaved: String? = null
 
     fun attach(context: Context) {
         synchronized(this) {
@@ -92,24 +93,17 @@ object Queue {
 
     private fun persist() {
         val target = file ?: return
-        val array = JSONArray()
-        _items.value.forEach { item ->
-            array.put(
-                JSONObject().apply {
-                    put("id", item.id)
-                    put("url", item.url)
-                    put("fmt", item.fmt)
-                    put("quality", item.quality)
-                    put("title", item.title)
-                    put("status", item.status)
-                    put("message", item.message)
-                },
-            )
-        }
-        try {
-            target.writeText(array.toString())
-        } catch (_: Exception) {
-            // A full disk must not stop a download.
+        synchronized(this) {
+            val text = queueJson(_items.value)
+            // Progress ticks build the same text as the last save, so they stop
+            // here and never touch the disk.
+            if (text == lastSaved) return
+            try {
+                target.writeText(text)
+                lastSaved = text
+            } catch (_: Exception) {
+                // A full disk must not stop a download.
+            }
         }
     }
 
@@ -141,4 +135,23 @@ object Queue {
             _items.value = emptyList()
         }
     }
+}
+
+/** The part of a queue item that must survive a restart. */
+internal fun queueJson(items: List<QueueItem>): String {
+    val array = JSONArray()
+    items.forEach { item ->
+        array.put(
+            JSONObject().apply {
+                put("id", item.id)
+                put("url", item.url)
+                put("fmt", item.fmt)
+                put("quality", item.quality)
+                put("title", item.title)
+                put("status", item.status)
+                put("message", item.message)
+            },
+        )
+    }
+    return array.toString()
 }
