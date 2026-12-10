@@ -14,8 +14,8 @@ android {
         // on Android 11+, so there is no older branch to keep.
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "2.1.0"
+        versionCode = 2
+        versionName = "2.1.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
