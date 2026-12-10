@@ -21,6 +21,8 @@ import android.app.Application
 import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import kotlinx.coroutines.runBlocking
+import java.io.File
 
 /**
  * Starts the bundled engine once and keeps the shared objects in one place.
@@ -30,6 +32,13 @@ import com.yausername.youtubedl_android.YoutubeDL
 class MetubeApp : Application() {
 
     val settings: Settings by lazy { Settings(this).also { it.load() } }
+
+    /** Where an imported cookies.txt lives. */
+    val cookiesFile: File by lazy { File(filesDir, "cookies.txt") }
+
+    /** The cookies file to hand to yt-dlp, or null when there is none. */
+    val cookies: File?
+        get() = cookiesFile.takeIf { it.isFile && it.length() > 0L }
 
     @Volatile
     var engineReady: Boolean = false
@@ -47,6 +56,13 @@ class MetubeApp : Application() {
             try {
                 YoutubeDL.getInstance().init(this)
                 FFmpeg.getInstance().init(this)
+                // Check for a new yt-dlp once a week, before anything downloads:
+                // an old yt-dlp is the usual reason a download starts to fail.
+                if (engineUpdateDue(settings.engineCheckedAt, System.currentTimeMillis()) &&
+                    runBlocking { Updater.update(this@MetubeApp) }
+                ) {
+                    settings.engineCheckedAt = System.currentTimeMillis()
+                }
                 engineReady = true
                 Log.i(TAG, "engine ready")
             } catch (e: Exception) {

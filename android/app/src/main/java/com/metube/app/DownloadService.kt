@@ -37,7 +37,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
@@ -50,9 +49,12 @@ import java.util.concurrent.ConcurrentHashMap
 class DownloadService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val running = ConcurrentHashMap<String, String>() // item id -> process id
-    private val paused = Collections.synchronizedSet(mutableSetOf<String>())
+    private val running = ConcurrentHashMap<String, String>() // item id -> run token
+    // Run tokens that a pause, cancel or remove stopped. A worker whose token is
+    // here ends quietly instead of turning into a failure.
+    private val aborted = Collections.synchronizedSet(mutableSetOf<String>())
     private val scheduleLock = Any()
+    private var runCounter = 0L
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotificationProgress = -1
 
@@ -60,7 +62,10 @@ class DownloadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        MetubeApp.instance?.let { Queue.attach(it) }
+        MetubeApp.instance?.let {
+            Queue.attach(it)
+            History.attach(it)
+        }
         createChannel()
         val manager = getSystemService(PowerManager::class.java)
         wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MeTube:download")
@@ -82,37 +87,29 @@ class DownloadService : Service() {
                 Queue.queuePaused()
                 schedule()
             }
+            ACTION_RESCHEDULE -> schedule()
             ACTION_PAUSE_ALL -> {
                 Queue.pauseAll()
-                running.forEach { (id, processId) ->
-                    paused.add(id)
-                    Engine.cancel(processId)
-                }
-                updateNotification()
+                running.values.forEach { abortRun(it) }
             }
             ACTION_PAUSE_ONE -> intent.getStringExtra(EXTRA_ID)?.let { id -> pauseOne(id) }
             ACTION_RESUME_ONE -> intent.getStringExtra(EXTRA_ID)?.let { id ->
-                paused.remove(id)
                 Queue.update(id) { it.copy(status = QueueItem.QUEUED) }
                 schedule()
             }
             ACTION_CANCEL_ONE -> intent.getStringExtra(EXTRA_ID)?.let { id ->
-                paused.remove(id)
                 Queue.update(id) { it.copy(status = QueueItem.CANCELLED, message = "") }
-                running[id]?.let { Engine.cancel(it) }
-                updateNotification()
+                running[id]?.let { abortRun(it) }
             }
             ACTION_RETRY_ONE -> intent.getStringExtra(EXTRA_ID)?.let { id ->
-                paused.remove(id)
                 Queue.update(id) {
                     it.copy(status = QueueItem.QUEUED, message = "", progress = 0f)
                 }
                 schedule()
             }
             ACTION_REMOVE_ONE -> intent.getStringExtra(EXTRA_ID)?.let { id ->
-                running[id]?.let { Engine.cancel(it) }
+                running[id]?.let { abortRun(it) }
                 Queue.remove(id)
-                updateNotification()
             }
         }
 
@@ -139,8 +136,11 @@ class DownloadService : Service() {
                     val slots = limit - running.size
                     if (slots <= 0) break
                     val next = Queue.nextQueued(running.keys.toSet()) ?: break
-                    running[next.id] = ""
-                    launchItem(next.id)
+                    // One token per run, so an old worker cannot answer for a
+                    // newer run of the same item.
+                    val token = "metube-${next.id}-${runCounter++}"
+                    running[next.id] = token
+                    launchItem(next.id, token)
                 }
             }
             updateNotification()
@@ -148,16 +148,18 @@ class DownloadService : Service() {
         }
     }
 
-    private fun launchItem(id: String) {
+    private fun launchItem(id: String, token: String) {
         scope.launch {
             try {
-                runItem(id)
+                runItem(id, token)
             } catch (e: Exception) {
                 Log.e(TAG, "worker failed", e)
-                Queue.update(id) { it.copy(status = QueueItem.failed(e.message ?: "unknown error")) }
+                if (token !in aborted) {
+                    Queue.update(id) { it.copy(status = QueueItem.failed(e.message ?: "unknown error")) }
+                }
             } finally {
-                running.remove(id)
-                paused.remove(id)
+                aborted.remove(token)
+                if (running[id] == token) running.remove(id)
                 updateNotification()
                 maybeSleep()
                 schedule()
@@ -165,10 +167,10 @@ class DownloadService : Service() {
         }
     }
 
-    private suspend fun runItem(id: String) {
+    private suspend fun runItem(id: String, processId: String) {
         val item = Queue.get(id) ?: return
-        val processId = "metube-$id"
-        running[id] = processId
+        // Paused or cancelled before this worker got going: nothing to run.
+        if (stopped(id, processId)) return
 
         Queue.update(id) {
             it.copy(status = QueueItem.STARTING, progress = 0f, speed = "", eta = "", message = "")
@@ -176,48 +178,50 @@ class DownloadService : Service() {
         updateNotification()
 
         awaitEngine()?.let { reason ->
+            if (processId in aborted) return
             Queue.update(id) { it.copy(status = QueueItem.failed(reason)) }
+            Queue.get(id)?.let { History.append(it, fileName = "", failureReason = reason) }
             return
         }
+
+        // The engine wait can last seconds; a pause during it must still win.
+        if (stopped(id, processId)) return
 
         val workDir = File(cacheDir, "dl/$id").apply {
             deleteRecursively()
             mkdirs()
         }
 
-        val result = withContext(Dispatchers.IO) {
-            Engine.download(
-                url = item.url,
-                fmt = item.fmt,
-                quality = item.quality,
-                outDir = workDir,
-                processId = processId,
-            ) { percent, eta, line ->
-                val current = Queue.get(id) ?: return@download
-                if (current.status == QueueItem.PAUSED || current.status == QueueItem.CANCELLED) {
-                    return@download
-                }
-                if (percent - current.progress < 1f && percent < 100f) return@download
-                Queue.update(id) {
-                    it.copy(
-                        progress = percent,
-                        eta = QueueItem.formatEta(eta),
-                        speed = parseSpeed(line),
-                    )
-                }
-                val rounded = percent.toInt()
-                if (rounded != lastNotificationProgress) {
-                    lastNotificationProgress = rounded
-                    updateNotification()
-                }
+        val result = Engine.download(
+            url = item.url,
+            fmt = item.fmt,
+            quality = item.quality,
+            outDir = workDir,
+            processId = processId,
+            cookies = MetubeApp.instance?.cookies,
+        ) { percent, eta, line ->
+            val current = Queue.get(id) ?: return@download
+            if (current.status == QueueItem.PAUSED || current.status == QueueItem.CANCELLED) {
+                return@download
+            }
+            if (percent - current.progress < 1f && percent < 100f) return@download
+            Queue.update(id) {
+                it.copy(
+                    progress = percent,
+                    eta = QueueItem.formatEta(eta),
+                    speed = parseSpeed(line),
+                )
+            }
+            val rounded = percent.toInt()
+            if (rounded != lastNotificationProgress) {
+                lastNotificationProgress = rounded
+                updateNotification()
             }
         }
 
-        val latest = Queue.get(id)
-        if (latest == null ||
-            latest.status == QueueItem.PAUSED ||
-            latest.status == QueueItem.CANCELLED
-        ) {
+        // Killed yt-dlp reports an exit code. A pause or cancel caused it, so the
+        // half file goes away and the card keeps its Paused / Cancelled text.
+        if (stopped(id, processId)) {
             workDir.deleteRecursively()
             return
         }
@@ -226,7 +230,8 @@ class DownloadService : Service() {
         if (file == null) {
             workDir.deleteRecursively()
             val reason = result.exceptionOrNull()?.message ?: "yt-dlp failed"
-            Queue.update(id) { it.copy(status = QueueItem.failed(shorten(reason)), speed = "") }
+            Queue.update(id) { it.copy(status = QueueItem.failed(cardFailure(reason)), speed = "") }
+            Queue.get(id)?.let { History.append(it, fileName = "", failureReason = reason) }
             return
         }
 
@@ -241,9 +246,13 @@ class DownloadService : Service() {
                     message = name,
                 )
             }
+            Queue.get(id)?.let { History.append(it, fileName = name, failureReason = "") }
         } catch (e: Exception) {
             Queue.update(id) {
                 it.copy(status = QueueItem.failed("could not copy to Download/: ${e.message}"))
+            }
+            Queue.get(id)?.let {
+                History.append(it, fileName = "", failureReason = e.message.orEmpty())
             }
         } finally {
             workDir.deleteRecursively()
@@ -256,7 +265,8 @@ class DownloadService : Service() {
      */
     private suspend fun awaitEngine(): String? {
         val app = MetubeApp.instance ?: return "the app is not ready"
-        repeat(120) {
+        // Long enough for a yt-dlp update that the app started on launch.
+        repeat(360) {
             if (app.engineReady) return null
             app.engineError?.let { return "engine failed to start: $it" }
             delay(500)
@@ -265,10 +275,22 @@ class DownloadService : Service() {
     }
 
     private fun pauseOne(id: String) {
-        paused.add(id)
-        Queue.update(id) { it.copy(status = QueueItem.PAUSED, speed = "") }
-        running[id]?.let { Engine.cancel(it) }
+        Queue.update(id) { it.copy(status = QueueItem.PAUSED, speed = "", eta = "") }
+        running[id]?.let { abortRun(it) }
         updateNotification()
+    }
+
+    /** Stops the run behind [token] and keeps its end from looking like a failure. */
+    private fun abortRun(token: String) {
+        aborted.add(token)
+        Engine.cancel(token)
+    }
+
+    /** True when this run was stopped, or its item is paused, cancelled or gone. */
+    private fun stopped(id: String, token: String): Boolean {
+        if (token in aborted) return true
+        val item = Queue.get(id) ?: return true
+        return item.status == QueueItem.PAUSED || item.status == QueueItem.CANCELLED
     }
 
     // --- notification ----------------------------------------------------
@@ -348,6 +370,7 @@ class DownloadService : Service() {
 
         const val ACTION_ADD = "com.metube.app.ADD"
         const val ACTION_START = "com.metube.app.START"
+        const val ACTION_RESCHEDULE = "com.metube.app.RESCHEDULE"
         const val ACTION_PAUSE_ALL = "com.metube.app.PAUSE_ALL"
         const val ACTION_PAUSE_ONE = "com.metube.app.PAUSE_ONE"
         const val ACTION_RESUME_ONE = "com.metube.app.RESUME_ONE"
@@ -371,6 +394,9 @@ class DownloadService : Service() {
         fun start(context: Context) = send(context) { it.action = ACTION_START }
 
         fun pauseAll(context: Context) = send(context) { it.action = ACTION_PAUSE_ALL }
+
+        /** Pick up a new parallel-download limit while workers are running. */
+        fun reschedule(context: Context) = send(context) { it.action = ACTION_RESCHEDULE }
 
         fun pause(context: Context, id: String) = send(context) { intent ->
             intent.action = ACTION_PAUSE_ONE
@@ -410,6 +436,9 @@ internal fun parseSpeed(line: String): String {
     val match = Regex("""at\s+([0-9.]+\s*[KMG]i?B/s)""").find(line)
     return match?.groupValues?.getOrNull(1)?.replace(" ", "") ?: ""
 }
+
+/** Card text for a failed download: the cookie hint when that is the fix, else the reason. */
+internal fun cardFailure(reason: String): String = cookiesHint(reason) ?: shorten(reason)
 
 /** Keep a failure line short enough for a card. */
 internal fun shorten(text: String, limit: Int = 160): String {

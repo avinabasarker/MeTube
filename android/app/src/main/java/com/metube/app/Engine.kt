@@ -39,12 +39,12 @@ object Engine {
         quality: String,
         outDir: File,
         processId: String,
-        subtitles: Boolean = false,
-        subtitleLangs: String = "en",
+        cookies: File? = null,
         onProgress: (Float, Long, String) -> Unit,
     ): Result<File> {
         val request = YoutubeDLRequest(url)
-        arguments(fmt, quality, outDir, subtitles, subtitleLangs).forEach { (flag, value) ->
+        arguments(fmt, quality, outDir, cookies)
+            .forEach { (flag, value) ->
             if (value == null) request.addOption(flag) else request.addOption(flag, value)
         }
 
@@ -57,7 +57,15 @@ object Engine {
                 },
             )
         } catch (e: Exception) {
-            return Result.failure(Exception(e.message ?: e.javaClass.simpleName))
+            // The library throws with yt-dlp's error output in the message and
+            // stops trying, so the exit code is lost.
+            return Result.failure(Exception(exceptionReason(e)))
+        }
+        // A failed run is a response with a non-zero exit code, not an
+        // exception, so the exit code and yt-dlp's own error text are the only
+        // way to say why it failed.
+        if (response.exitCode != 0) {
+            return Result.failure(Exception(failureReason(response.exitCode, response.err)))
         }
         val file = resolveOutput(response.out, outDir)
             ?: return Result.failure(Exception("yt-dlp finished but wrote no file"))
@@ -80,8 +88,7 @@ object Engine {
         fmt: String,
         quality: String,
         outDir: File,
-        subtitles: Boolean = false,
-        subtitleLangs: String = "en",
+        cookies: File? = null,
     ): List<Pair<String, String?>> {
         val args = mutableListOf(
             "--quiet" to null,
@@ -97,6 +104,9 @@ object Engine {
             "--print" to "after_move:%(filepath)s",
         )
 
+        // Private and age-restricted videos need the user's own cookies.
+        cookies?.let { args += "--cookies" to it.absolutePath }
+
         when (fmt) {
             "MP4" -> {
                 val height = Formats.QUALITY_HEIGHT[quality]
@@ -108,10 +118,6 @@ object Engine {
                 args += "-f" to selector
                 args += "-S" to "res,codec:h264:m4a"
                 args += "--merge-output-format" to "mp4"
-                if (subtitles) {
-                    args += "--embed-subs" to null
-                    args += "--sub-langs" to subtitleLangs
-                }
             }
             "MP3" -> {
                 args += "-x" to null
@@ -145,5 +151,64 @@ object Engine {
         return dir.listFiles()
             ?.filter { it.isFile && it.length() > 0 && it.extension.lowercase() in MEDIA_EXTENSIONS }
             ?.maxByOrNull { it.lastModified() }
+    }
+}
+
+/**
+ * The one line that explains a failure, taken from yt-dlp's error output.
+ * "ERROR:" is dropped because the card already shows "Failed:".
+ */
+internal fun engineErrorLine(err: String): String? {
+    val lines = err.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+    return lines.lastOrNull { it.startsWith("ERROR:") }
+        ?.removePrefix("ERROR:")
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: lines.lastOrNull { !it.startsWith("WARNING:") }
+}
+
+/** Card text when yt-dlp returned a non-zero exit code. */
+internal fun failureReason(exitCode: Int, err: String): String {
+    val detail = engineErrorLine(err)
+    return if (detail == null) {
+        "yt-dlp exit $exitCode with no error text"
+    } else {
+        "yt-dlp exit $exitCode: $detail"
+    }
+}
+
+/** Card text when the library threw; its message carries the error output only. */
+internal fun exceptionReason(e: Exception): String {
+    val detail = engineErrorLine(e.message.orEmpty())
+    val fallback = e.message?.trim().orEmpty().ifEmpty { e.javaClass.simpleName }
+    return if (detail == null) fallback else "yt-dlp: $detail"
+}
+
+/**
+ * Card text for a video that only the user's own cookies can open, else null.
+ * The imported cookies.txt is the one thing the user can do about it.
+ */
+internal fun cookiesHint(reason: String): String? {
+    val text = reason.lowercase()
+    val ageGated = listOf(
+        "age-restricted",
+        "age restricted",
+        "confirm your age",
+        "inappropriate for some users",
+    ).any { it in text }
+    val needsSignIn = listOf(
+        "sign in to confirm",
+        "sign in to view",
+        "login required",
+        "private video",
+        "members-only",
+        "join this channel",
+    ).any { it in text }
+    return when {
+        ageGated -> "This video is age-restricted. Tap Settings, Import cookies.txt, and use" +
+            " a cookies.txt from an account that can watch it."
+        needsSignIn -> "This video needs a sign-in. Tap Settings, Import cookies.txt, and use a" +
+            " cookies.txt from a signed-in browser."
+        else -> null
     }
 }
