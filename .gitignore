@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+data/
+downloads/
+*.log
+*.zip
+bin/
+.testdata/
+.DS_Store
